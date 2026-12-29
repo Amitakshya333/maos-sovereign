@@ -1,6 +1,22 @@
 // DESIGN.md D5/D7 Routines View + Week Calendar + CONTRACTS.md 5.3 & A7 policies.
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { ChevronDownIcon, ChevronRightIcon, PlusIcon, TrashIcon } from '../components/icons';
+import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  ErrorState,
+  Input,
+  PageFrame,
+  Row,
+  SectionLabel,
+  Select,
+  Skeleton,
+  Switch,
+  Tabs,
+  type Tone,
+} from '../components/kit';
 import { MarkdownText } from '../components/MarkdownText';
 import { CoworkerAvatar } from './CoworkerAvatar';
 import { buildCoworkerRoster, formatRelativeTime, type CoworkerProfile } from './coworkerHelpers';
@@ -15,6 +31,7 @@ import {
   runRoutineNow,
 } from './ringClient';
 import type { DomainModel, RingAgentInfo, RoutineRow, RoutineRunRow } from './ringTypes';
+import './routines.css';
 
 const DAY_META = [
   { key: 'mon', short: 'Mon', defaultSchedule: 'mondays 09:00' },
@@ -69,35 +86,36 @@ function routineOccursOnDay(schedule: string, dayKey: string): boolean {
   return false;
 }
 
-function statusBadgeInfo(r: RoutineRow): { label: string; cls: string } {
+function statusBadgeInfo(r: RoutineRow): { label: string; tone: Tone; pulse?: boolean } {
   if (r.running_since || r.last_status === 'running') {
-    return { label: 'running', cls: 'cw-status-accent' };
+    return { label: 'running', tone: 'info', pulse: true };
   }
   if (!r.enabled) {
-    return { label: 'paused', cls: 'cw-status-muted' };
+    return { label: 'paused', tone: 'muted' };
   }
   if (r.last_status === 'needs_attention') {
-    return { label: 'needs attention', cls: 'cw-status-warn' };
+    return { label: 'needs attention', tone: 'warn' };
   }
   if (r.last_status === 'failed' || r.fail_count >= 3) {
-    return { label: 'failed', cls: 'cw-status-danger' };
+    return { label: 'failed', tone: 'bad' };
   }
   if (r.last_status === 'done' || r.last_status === 'completed') {
-    return { label: 'done', cls: 'cw-status-ok' };
+    return { label: 'done', tone: 'ok' };
   }
   if (r.last_status === 'queued') {
-    return { label: 'queued', cls: 'cw-status-muted' };
+    return { label: 'queued', tone: 'muted' };
   }
-  return { label: 'never run', cls: 'cw-status-muted' };
+  return { label: 'never run', tone: 'muted' };
 }
 
-const WEEKDAY_RE = /^(monday|mondays|tuesday|tuesdays|wednesday|wednesdays|thursday|thursdays|friday|fridays|saturday|saturdays|sunday|sundays)$/;
+const WEEKDAY_RE =
+  /^(monday|mondays|tuesday|tuesdays|wednesday|wednesdays|thursday|thursdays|friday|fridays|saturday|saturdays|sunday|sundays)$/;
 const HH_MM_RE = /^([01]?\d|2[0-3]):([0-5]\d)$/;
 const ISO_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/i;
 
 function validateRoutineSchedule(raw: string): string | null {
   const trimmed = raw.trim();
-  if (!trimmed) return null; // falls back to default weekdays 09:00
+  if (!trimmed) return null;
   const lower = trimmed.toLowerCase();
   if (lower.startsWith('every ')) {
     const spec = lower.slice(6).trim();
@@ -138,18 +156,21 @@ function friendlyRoutineError(err: unknown, fallback: string): string {
   return cleaned || fallback;
 }
 
-function calendarSlotBadge(r: RoutineRow, day: WeekDaySlot): { label: string; cls: string } {
+function calendarSlotBadge(
+  r: RoutineRow,
+  day: WeekDaySlot,
+): { label: string; tone: Tone; pulse?: boolean } {
   if (r.running_since || r.last_status === 'running') {
-    return { label: 'running', cls: 'cw-status-accent' };
+    return { label: 'running', tone: 'info', pulse: true };
   }
   if (!r.enabled) {
-    return { label: 'paused', cls: 'cw-status-muted' };
+    return { label: 'paused', tone: 'muted' };
   }
   if (day.isFuture) {
-    return { label: 'scheduled', cls: 'cw-status-muted' };
+    return { label: 'scheduled', tone: 'muted' };
   }
   if (day.isToday && !r.last_status && !r.last_run_at && r.fail_count === 0) {
-    return { label: 'scheduled', cls: 'cw-status-muted' };
+    return { label: 'scheduled', tone: 'muted' };
   }
   return statusBadgeInfo(r);
 }
@@ -166,7 +187,6 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Expanded routine (A7 policies + run history)
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [runsById, setRunsById] = useState<Record<string, RoutineRunRow[]>>({});
   const [loadingRunsById, setLoadingRunsById] = useState<Record<string, boolean>>({});
@@ -177,7 +197,6 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
   const [busyId, setBusyId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
-  // Create form (from button or clicking calendar slot)
   const [createOpen, setCreateOpen] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
   const [botId, setBotId] = useState('analyst');
@@ -303,10 +322,7 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
     }
   };
 
-  const handlePatch = async (
-    id: string,
-    patch: Parameters<typeof patchRoutine>[1],
-  ) => {
+  const handlePatch = async (id: string, patch: Parameters<typeof patchRoutine>[1]) => {
     setBusyId(id);
     setErrorMsg(null);
     try {
@@ -361,502 +377,557 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
   };
 
   return (
-    <div className="cw-page-scroll" data-testid="routines-view">
-      <div className="cw-page-inner cw-page-wide">
-        <header className="cw-mem-head">
-          <div>
-            <h1 className="cw-inbox-hero-title">Routines</h1>
-            <p className="cw-inbox-hero-sub">
-              Scheduled tasks that run on your device and leave a short update when done.
-            </p>
-          </div>
-          <div className="cw-mem-head-actions">
-            <input
-              type="search"
-              placeholder="Search routines…"
-              value={routineQuery}
-              onChange={(e) => setRoutineQuery(e.target.value)}
-              aria-label="Search routines"
-              data-testid="routine-search-input"
-            />
-            <select
-              value={routineCoworker}
-              onChange={(e) => setRoutineCoworker(e.target.value)}
-              aria-label="Filter routines by coworker"
-              data-testid="routine-coworker-filter"
-            >
-              <option value="all">All coworkers</option>
-              {roster.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
-            <div className="cw-segmented" role="tablist" aria-label="Routines display mode">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={viewMode === 'list'}
-                className={`cw-seg-btn ${viewMode === 'list' ? 'active' : ''}`}
-                onClick={() => setViewMode('list')}
-                data-testid="routines-tab-list"
-              >
-                List
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={viewMode === 'calendar'}
-                className={`cw-seg-btn ${viewMode === 'calendar' ? 'active' : ''}`}
-                onClick={() => setViewMode('calendar')}
-                data-testid="routines-tab-calendar"
-              >
-                Week calendar
-              </button>
-            </div>
-            <button
-              type="button"
-              className="cw-btn cw-btn-primary"
-              onClick={() => {
-                if (createOpen) {
-                  resetCreateForm();
-                  setCreateOpen(false);
-                } else {
-                  setCreateOpen(true);
-                }
-              }}
-              data-testid="routines-new-btn"
-            >
-              <PlusIcon size={14} /> New routine
-            </button>
-          </div>
-        </header>
+    <PageFrame
+      title="Routines"
+      subtitle="Scheduled tasks that run on your device and leave a short update when done."
+      wide={viewMode === 'calendar'}
+      testId="routines-view"
+      actions={
+        <div className="rtn-actions">
+          <Input
+            type="search"
+            className="rtn-search"
+            placeholder="Search routines…"
+            value={routineQuery}
+            onChange={(e) => setRoutineQuery(e.target.value)}
+            aria-label="Search routines"
+            testId="routine-search-input"
+          />
+          <Select
+            className="rtn-filter"
+            value={routineCoworker}
+            onChange={(e) => setRoutineCoworker(e.target.value)}
+            aria-label="Filter routines by coworker"
+            testId="routine-coworker-filter"
+          >
+            <option value="all">All coworkers</option>
+            {roster.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+              </option>
+            ))}
+          </Select>
+          <Button
+            variant="primary"
+            size="sm"
+            icon={<PlusIcon size={14} />}
+            onClick={() => {
+              if (createOpen) {
+                resetCreateForm();
+                setCreateOpen(false);
+              } else {
+                setCreateOpen(true);
+              }
+            }}
+            testId="routines-new-btn"
+          >
+            New routine
+          </Button>
+        </div>
+      }
+      tabs={
+        <Tabs
+          ariaLabel="Routines display mode"
+          value={viewMode}
+          onChange={setViewMode}
+          items={[
+            { id: 'list', label: 'List', testId: 'routines-tab-list' },
+            { id: 'calendar', label: 'Week calendar', testId: 'routines-tab-calendar' },
+          ]}
+        />
+      }
+    >
+      <div className="rtn-stack">
+        {loading && <Skeleton variant="rows" rows={4} />}
 
-        {errorMsg && (
-          <div className="cw-inline-alert" role="alert">
-            {errorMsg}
+        {errorMsg && !loading && routines.length === 0 && !createOpen ? (
+          <ErrorState
+            title="Could not load routines"
+            message={errorMsg}
+            onRetry={() => void loadAll()}
+          />
+        ) : errorMsg ? (
+          <div className="rtn-alert" role="alert">
+            <span>{errorMsg}</span>
+            <Button variant="ghost" size="sm" onClick={() => setErrorMsg(null)}>
+              Dismiss
+            </Button>
           </div>
-        )}
+        ) : null}
 
-        {/* Create routine form (A7 policies included) */}
         {createOpen && (
-          <form className="cw-ctx-card cw-routine-create" onSubmit={(e) => void handleCreate(e)} data-testid="routines-create-form">
-            <div className="cw-ctx-title">Schedule a routine</div>
-            <div className="cw-onboard-grid">
-              <label className="cw-form-field">
-                <span className="cw-form-label">Coworker</span>
-                <select value={botId} onChange={(e) => setBotId(e.target.value)} aria-label="Routine coworker">
-                  {roster.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="cw-form-field">
-                <span className="cw-form-label">Task sentence *</span>
-                <input
-                  type="text"
-                  required
-                  placeholder="e.g. Check monthly budget notes"
-                  value={titleDraft}
-                  onChange={(e) => setTitleDraft(e.target.value)}
-                  data-testid="routine-title-input"
-                />
-              </label>
-              <label className="cw-form-field">
-                <span className="cw-form-label">Schedule</span>
-                <input
-                  type="text"
-                  value={scheduleDraft}
-                  onChange={(e) => setScheduleDraft(e.target.value)}
-                  aria-label="Schedule"
-                  aria-invalid={Boolean(scheduleError)}
-                  data-testid="routine-schedule-input"
-                />
-                {scheduleError ? (
-                  <span className="cw-form-error" role="alert" data-testid="routine-schedule-error">
-                    {scheduleError}
-                  </span>
-                ) : (
-                  <span className="cw-form-hint">
-                    weekdays 08:30 · daily 09:00 · Mondays 09:00 · every 15m
-                  </span>
-                )}
-              </label>
-              <label className="cw-form-field">
-                <span className="cw-form-label">Mode</span>
-                <select value={modeDraft} onChange={(e) => setModeDraft(e.target.value as 'tell' | 'act')} aria-label="Mode">
-                  <option value="tell">Tell (read & report)</option>
-                  <option value="act">Act (prepare for approval)</option>
-                </select>
-              </label>
-              <label className="cw-form-field">
-                <span className="cw-form-label">Task mode</span>
-                <select
-                  value={taskMode}
-                  onChange={(e) => setTaskMode(e.target.value as 'freeform' | 'file_organize' | 'digest')}
-                  aria-label="Task mode"
-                  data-testid="routine-task-mode-select"
-                >
-                  <option value="freeform">Freeform prompt</option>
-                  <option value="file_organize">File organizer</option>
-                  <option value="digest">Digest</option>
-                </select>
-              </label>
-              <label className="cw-form-field">
-                <span className="cw-form-label">If missed while offline</span>
-                <select value={missedPolicy} onChange={(e) => setMissedPolicy(e.target.value as 'skip' | 'run_once')} aria-label="Missed policy">
-                  <option value="skip">Skip missed slot</option>
-                  <option value="run_once">Run once on wake</option>
-                </select>
-              </label>
-              <label className="cw-form-field">
-                <span className="cw-form-label">If already running</span>
-                <select value={overlapPolicy} onChange={(e) => setOverlapPolicy(e.target.value as 'skip' | 'wait')} aria-label="Overlap policy">
-                  <option value="skip">Skip overlapping run</option>
-                  <option value="wait">Wait for previous run</option>
-                </select>
-              </label>
-              <label className="cw-form-field">
-                <span className="cw-form-label">Where it posts</span>
-                <select value={runLocation} onChange={(e) => setRunLocation(e.target.value as 'thread' | 'main')} aria-label="Run location">
-                  <option value="thread">Dedicated thread</option>
-                  <option value="main">Main chat</option>
-                </select>
-              </label>
-            </div>
-            <div className="cw-create-submit-row">
-              <button
-                type="button"
-                className="cw-btn"
-                onClick={() => {
-                  resetCreateForm();
-                  setCreateOpen(false);
-                }}
-                data-testid="routine-cancel-btn"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="cw-btn cw-btn-primary"
-                disabled={!titleDraft.trim() || Boolean(scheduleError) || creating}
-                data-testid="routine-save-btn"
-              >
-                {creating ? 'Saving…' : 'Save routine'}
-              </button>
-            </div>
+          <form onSubmit={(e) => void handleCreate(e)} data-testid="routines-create-form">
+            <Card
+              header={<span className="rtn-form-title">Schedule a routine</span>}
+              footer={
+                <div className="rtn-form-actions">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      resetCreateForm();
+                      setCreateOpen(false);
+                    }}
+                    testId="routine-cancel-btn"
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="sm"
+                    disabled={!titleDraft.trim() || Boolean(scheduleError) || creating}
+                    loading={creating}
+                    testId="routine-save-btn"
+                  >
+                    {creating ? 'Saving…' : 'Save routine'}
+                  </Button>
+                </div>
+              }
+            >
+              <div className="rtn-form-grid">
+                <label className="rtn-field">
+                  <span className="rtn-field-label">coworker</span>
+                  <Select
+                    value={botId}
+                    onChange={(e) => setBotId(e.target.value)}
+                    aria-label="Routine coworker"
+                  >
+                    {roster.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </Select>
+                </label>
+                <label className="rtn-field">
+                  <span className="rtn-field-label">task sentence *</span>
+                  <Input
+                    type="text"
+                    required
+                    placeholder="e.g. Check monthly budget notes"
+                    value={titleDraft}
+                    onChange={(e) => setTitleDraft(e.target.value)}
+                    testId="routine-title-input"
+                  />
+                </label>
+                <label className="rtn-field">
+                  <span className="rtn-field-label">schedule</span>
+                  <Input
+                    type="text"
+                    mono
+                    value={scheduleDraft}
+                    onChange={(e) => setScheduleDraft(e.target.value)}
+                    aria-label="Schedule"
+                    error={Boolean(scheduleError)}
+                    testId="routine-schedule-input"
+                  />
+                  {scheduleError ? (
+                    <span
+                      className="rtn-field-error"
+                      role="alert"
+                      data-testid="routine-schedule-error"
+                    >
+                      {scheduleError}
+                    </span>
+                  ) : (
+                    <span className="rtn-field-hint">
+                      weekdays 08:30 · daily 09:00 · Mondays 09:00 · every 15m
+                    </span>
+                  )}
+                </label>
+                <label className="rtn-field">
+                  <span className="rtn-field-label">mode</span>
+                  <Select
+                    value={modeDraft}
+                    onChange={(e) => setModeDraft(e.target.value as 'tell' | 'act')}
+                    aria-label="Mode"
+                  >
+                    <option value="tell">Tell (read & report)</option>
+                    <option value="act">Act (prepare for approval)</option>
+                  </Select>
+                </label>
+                <label className="rtn-field">
+                  <span className="rtn-field-label">task mode</span>
+                  <Select
+                    value={taskMode}
+                    onChange={(e) =>
+                      setTaskMode(e.target.value as 'freeform' | 'file_organize' | 'digest')
+                    }
+                    aria-label="Task mode"
+                    testId="routine-task-mode-select"
+                  >
+                    <option value="freeform">Freeform prompt</option>
+                    <option value="file_organize">File organizer</option>
+                    <option value="digest">Digest</option>
+                  </Select>
+                </label>
+                <label className="rtn-field">
+                  <span className="rtn-field-label">if missed while offline</span>
+                  <Select
+                    value={missedPolicy}
+                    onChange={(e) => setMissedPolicy(e.target.value as 'skip' | 'run_once')}
+                    aria-label="Missed policy"
+                  >
+                    <option value="skip">Skip missed slot</option>
+                    <option value="run_once">Run once on wake</option>
+                  </Select>
+                </label>
+                <label className="rtn-field">
+                  <span className="rtn-field-label">if already running</span>
+                  <Select
+                    value={overlapPolicy}
+                    onChange={(e) => setOverlapPolicy(e.target.value as 'skip' | 'wait')}
+                    aria-label="Overlap policy"
+                  >
+                    <option value="skip">Skip overlapping run</option>
+                    <option value="wait">Wait for previous run</option>
+                  </Select>
+                </label>
+                <label className="rtn-field">
+                  <span className="rtn-field-label">where it posts</span>
+                  <Select
+                    value={runLocation}
+                    onChange={(e) => setRunLocation(e.target.value as 'thread' | 'main')}
+                    aria-label="Run location"
+                  >
+                    <option value="thread">Dedicated thread</option>
+                    <option value="main">Main chat</option>
+                  </Select>
+                </label>
+              </div>
+            </Card>
           </form>
         )}
 
-        {/* D7 Empty State */}
-        {!loading && routines.length === 0 && viewMode === 'list' && (
-          <div className="cw-d7-card" data-testid="routines-placeholder">
-            <div className="cw-d7-ghost-cal" aria-hidden="true">
-              {['Mon', 'Tue', 'Wed', 'Thu', 'Fri'].map((day, idx) => (
-                <div key={day} className="cw-d7-cal-col">
-                  <span className="cw-d7-cal-day">{day}</span>
-                  {idx % 2 === 0 && <span className="cw-d7-cal-pill" />}
-                </div>
-              ))}
-            </div>
-            <h2 className="cw-d7-title">Set it once. Find it done.</h2>
-            <p className="cw-d7-body">
-              Coworkers keep their own schedule and leave a note each time.
-            </p>
-            <div className="cw-mem-row-actions">
-              <button type="button" className="cw-btn cw-btn-primary" onClick={() => setCreateOpen(true)}>
-                Create routine
-              </button>
-              <button type="button" className="cw-btn" onClick={onGoCoworkers}>
-                Ask a coworker
-              </button>
-            </div>
-          </div>
+        {!loading && routines.length === 0 && !errorMsg && viewMode === 'list' && (
+          <EmptyState
+            testId="routines-placeholder"
+            title="Set it once. Find it done."
+            description="Coworkers keep their own schedule and leave a note each time."
+            action={
+              <div className="rtn-actions">
+                <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
+                  Create routine
+                </Button>
+                <Button variant="secondary" size="sm" onClick={onGoCoworkers}>
+                  Ask a coworker
+                </Button>
+              </div>
+            }
+          />
         )}
 
         {!loading && routines.length === 0 && viewMode === 'calendar' && (
-          <div className="cw-inline-confirm" data-testid="routines-calendar-empty-banner">
+          <div className="rtn-banner" data-testid="routines-calendar-empty-banner">
             <div>
               <strong>No routines scheduled yet.</strong>{' '}
-              <span className="cw-d7-body">
-                Click + or any day slot below to schedule one.
-              </span>
+              <span className="rtn-banner-sub">Click + or any day slot below to schedule one.</span>
             </div>
-            <div className="cw-mem-row-actions">
-              <button type="button" className="cw-btn cw-btn-primary" onClick={() => setCreateOpen(true)}>
+            <div className="rtn-banner-actions">
+              <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
                 Create routine
-              </button>
-              <button type="button" className="cw-btn" onClick={onGoCoworkers}>
+              </Button>
+              <Button variant="secondary" size="sm" onClick={onGoCoworkers}>
                 Ask a coworker
-              </button>
+              </Button>
             </div>
           </div>
         )}
 
         {!loading && routines.length > 0 && visibleRoutines.length === 0 && viewMode === 'list' && (
-          <div className="cw-d7-card" data-testid="routines-no-match">
-            <h2 className="cw-d7-title">No routines match your filters.</h2>
-            <p className="cw-d7-body">Try a different search or coworker.</p>
-            <button
-              type="button"
-              className="cw-btn"
-              onClick={() => {
-                setRoutineQuery('');
-                setRoutineCoworker('all');
-              }}
-            >
-              Clear filters
-            </button>
-          </div>
+          <EmptyState
+            testId="routines-no-match"
+            title="No routines match your filters."
+            description="Try a different search or coworker."
+            action={
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  setRoutineQuery('');
+                  setRoutineCoworker('all');
+                }}
+              >
+                Clear filters
+              </Button>
+            }
+          />
         )}
 
-        {!loading && routines.length > 0 && visibleRoutines.length === 0 && viewMode === 'calendar' && (
-          <div className="cw-inline-confirm" data-testid="routines-no-match">
-            <div>
-              <strong>No routines match your filters.</strong>{' '}
-              <span className="cw-d7-body">Try a different search or coworker.</span>
+        {!loading &&
+          routines.length > 0 &&
+          visibleRoutines.length === 0 &&
+          viewMode === 'calendar' && (
+            <div className="rtn-banner" data-testid="routines-no-match">
+              <div>
+                <strong>No routines match your filters.</strong>{' '}
+                <span className="rtn-banner-sub">Try a different search or coworker.</span>
+              </div>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  setRoutineQuery('');
+                  setRoutineCoworker('all');
+                }}
+              >
+                Clear filters
+              </Button>
             </div>
-            <button
-              type="button"
-              className="cw-btn"
-              onClick={() => {
-                setRoutineQuery('');
-                setRoutineCoworker('all');
-              }}
-            >
-              Clear filters
-            </button>
-          </div>
-        )}
+          )}
 
-        {/* List View */}
         {!loading && visibleRoutines.length > 0 && viewMode === 'list' && (
-          <section className="cw-inbox-card-stack" data-testid="routines-list">
-            {visibleRoutines.map((r) => {
-              const cw = coworkerById.get(r.bot_id) ?? roster[0];
-              const badge = statusBadgeInfo(r);
-              const isExpanded = expandedId === r.id;
-              const runs = runsById[r.id] ?? [];
-              return (
-                <article key={r.id} className="cw-inbox-card" data-testid={`routine-card-${r.id}`}>
-                  <div className="cw-inbox-card-top">
-                    <div className="cw-inbox-card-who">
-                      <CoworkerAvatar
-                        coworkerId={cw.id}
-                        name={cw.name}
-                        initials={cw.avatar}
-                        color={cw.avatarColor}
-                        glyph={cw.avatarGlyph}
-                        size={20}
-                      />
-                      <span className="cw-inbox-bot-name">{cw.name}</span>
-                      <span className={`cw-status-badge ${badge.cls}`}>{badge.label}</span>
-                    </div>
-                    <div className="cw-mem-row-actions">
-                      <button
-                        type="button"
-                        className="cw-mini-btn"
-                        disabled={busyId === r.id}
-                        onClick={() => void handleRunNow(r.id)}
-                        data-testid={`routine-run-${r.id}`}
-                      >
-                        Run now
-                      </button>
-                      <label className="cw-switch-label">
-                        <input
-                          type="checkbox"
-                          checked={r.enabled}
-                          disabled={busyId === r.id}
-                          aria-label={`Toggle ${r.title_sentence}`}
-                          onChange={(e) => void handlePatch(r.id, { enabled: e.target.checked })}
+          <div className="rtn-list-wrap">
+            <SectionLabel label="routines" count={visibleRoutines.length} />
+            <section className="rtn-list" data-testid="routines-list">
+              {visibleRoutines.map((r) => {
+                const cw = coworkerById.get(r.bot_id) ?? roster[0];
+                const badge = statusBadgeInfo(r);
+                const isExpanded = expandedId === r.id;
+                const runs = runsById[r.id] ?? [];
+                return (
+                  <article key={r.id} className="rtn-item" data-testid={`routine-card-${r.id}`}>
+                    <Row
+                      lead={
+                        <CoworkerAvatar
+                          coworkerId={cw.id}
+                          name={cw.name}
+                          initials={cw.avatar}
+                          color={cw.avatarColor}
+                          glyph={cw.avatarGlyph}
+                          size={20}
                         />
-                        <span>{r.enabled ? 'On' : 'Off'}</span>
-                      </label>
-                    </div>
-                  </div>
+                      }
+                      title={r.title_sentence}
+                      meta={
+                        <span className="rtn-row-meta">
+                          {cw.name} · {r.schedule}
+                          {r.quiet_hours ? ` · quiet ${r.quiet_hours}` : ''}
+                          {r.last_run_at ? ` · last ran ${formatRelativeTime(r.last_run_at)}` : ''}
+                        </span>
+                      }
+                      trailing={
+                        <span className="rtn-row-trailing">
+                          <Badge tone={badge.tone} dot pulse={badge.pulse}>
+                            {badge.label}
+                          </Badge>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled={busyId === r.id}
+                            onClick={() => void handleRunNow(r.id)}
+                            testId={`routine-run-${r.id}`}
+                          >
+                            Run now
+                          </Button>
+                          <Switch
+                            checked={r.enabled}
+                            disabled={busyId === r.id}
+                            onChange={(checked) => void handlePatch(r.id, { enabled: checked })}
+                            label={
+                              <>
+                                <span className="rtn-sr-only">Toggle {r.title_sentence} </span>
+                                {r.enabled ? 'On' : 'Off'}
+                              </>
+                            }
+                          />
+                        </span>
+                      }
+                    />
 
-                  <div className="cw-routine-main">
-                    <h3 className="cw-inbox-card-title">{r.title_sentence}</h3>
-                    <p className="cw-inbox-card-summary">
-                      {r.schedule}
-                      {r.quiet_hours ? ` · quiet ${r.quiet_hours}` : ''}
-                      {r.last_run_at ? ` · last ran ${formatRelativeTime(r.last_run_at)}` : ''}
-                    </p>
-                  </div>
-
-                  <div className="cw-inbox-card-actions">
-                    <button
-                      type="button"
-                      className="cw-link-inline"
-                      aria-expanded={isExpanded}
-                      onClick={() => void toggleExpand(r.id)}
-                      data-testid={`routine-expand-${r.id}`}
-                    >
-                      {isExpanded ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
-                      <span>Policies & run history</span>
-                    </button>
-                    {confirmDeleteId === r.id ? (
-                      <span className="cw-delete-confirm" data-testid={`routine-del-confirm-${r.id}`}>
-                        <span>Delete?</span>
-                        <button
-                          type="button"
-                          className="cw-mini-btn cw-mini-btn-danger"
-                          disabled={busyId === r.id}
-                          onClick={() => void handleDelete(r.id)}
-                          data-testid={`routine-del-yes-${r.id}`}
-                        >
-                          Confirm
-                        </button>
-                        <button
-                          type="button"
-                          className="cw-mini-btn"
-                          onClick={() => setConfirmDeleteId(null)}
-                        >
-                          Cancel
-                        </button>
-                      </span>
-                    ) : (
-                      <button
-                        type="button"
-                        className="cw-mini-btn"
-                        aria-label={`Delete ${r.title_sentence}`}
-                        title="Delete routine"
-                        disabled={busyId === r.id}
-                        onClick={() => setConfirmDeleteId(r.id)}
-                        data-testid={`routine-del-${r.id}`}
+                    <div className="rtn-item-foot">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        aria-expanded={isExpanded}
+                        icon={
+                          isExpanded ? (
+                            <ChevronDownIcon size={13} />
+                          ) : (
+                            <ChevronRightIcon size={13} />
+                          )
+                        }
+                        onClick={() => void toggleExpand(r.id)}
+                        testId={`routine-expand-${r.id}`}
                       >
-                        <TrashIcon size={13} />
-                      </button>
-                    )}
-                  </div>
-
-                  {isExpanded && (
-                    <div className="cw-routine-drawer">
-                      <div className="cw-onboard-grid">
-                        <label className="cw-form-field">
-                          <span className="cw-form-label">Missed while offline</span>
-                          <select
-                            value={r.missed_policy ?? 'skip'}
-                            onChange={(e) => void handlePatch(r.id, { missed_policy: e.target.value })}
-                            aria-label="Missed policy"
+                        Policies & run history
+                      </Button>
+                      {confirmDeleteId === r.id ? (
+                        <span
+                          className="rtn-delete-confirm"
+                          data-testid={`routine-del-confirm-${r.id}`}
+                        >
+                          <span>Delete?</span>
+                          <Button
+                            variant="danger"
+                            size="sm"
+                            disabled={busyId === r.id}
+                            onClick={() => void handleDelete(r.id)}
+                            testId={`routine-del-yes-${r.id}`}
                           >
-                            <option value="skip">Skip missed slot</option>
-                            <option value="run_once">Run once on wake</option>
-                          </select>
-                        </label>
-                        <label className="cw-form-field">
-                          <span className="cw-form-label">If already running</span>
-                          <select
-                            value={r.overlap_policy ?? 'skip'}
-                            onChange={(e) => void handlePatch(r.id, { overlap_policy: e.target.value })}
-                            aria-label="Overlap policy"
+                            Confirm
+                          </Button>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => setConfirmDeleteId(null)}
                           >
-                            <option value="skip">Skip overlapping run</option>
-                            <option value="wait">Wait for previous run</option>
-                          </select>
-                        </label>
-                        <label className="cw-form-field">
-                          <span className="cw-form-label">Posts to</span>
-                          <select
-                            value={r.run_location ?? 'thread'}
-                            onChange={(e) => void handlePatch(r.id, { run_location: e.target.value })}
-                            aria-label="Run location"
-                          >
-                            <option value="thread">Dedicated thread</option>
-                            <option value="main">Main chat</option>
-                          </select>
-                        </label>
-                      </div>
-
-                      <div className="cw-section-label">RECENT RUNS · {runs.length}</div>
-                      {runsErrorById[r.id] ? (
-                        <div className="cw-inline-alert" role="alert" data-testid={`routine-runs-error-${r.id}`}>
-                          <span>Run history unavailable: {runsErrorById[r.id]}</span>
-                          <button
-                            type="button"
-                            className="cw-mini-btn"
-                            onClick={() => void loadRuns(r.id)}
-                            data-testid={`routine-runs-retry-${r.id}`}
-                          >
-                            Retry
-                          </button>
-                        </div>
-                      ) : loadingRunsById[r.id] && runs.length === 0 ? (
-                        <div className="cw-d7-body">Loading run history…</div>
-                      ) : runs.length === 0 ? (
-                        <div className="cw-d7-body">No runs recorded yet.</div>
+                            Cancel
+                          </Button>
+                        </span>
                       ) : (
-                        <div className="cw-mem-list">
-                          {runs.map((runRow) => {
-                            const summaryText = (runRow.summary || '').trim();
-                            const errorText = (runRow.error || '').trim();
-                            return (
-                              <div key={runRow.id} className="cw-mem-row">
-                                <div className="cw-mem-row-body">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          aria-label={`Delete ${r.title_sentence}`}
+                          title="Delete routine"
+                          disabled={busyId === r.id}
+                          onClick={() => setConfirmDeleteId(r.id)}
+                          testId={`routine-del-${r.id}`}
+                          icon={<TrashIcon size={13} />}
+                        >
+                          Delete
+                        </Button>
+                      )}
+                    </div>
+
+                    {isExpanded && (
+                      <div className="rtn-drawer">
+                        <div className="rtn-form-grid">
+                          <label className="rtn-field">
+                            <span className="rtn-field-label">missed while offline</span>
+                            <Select
+                              value={r.missed_policy ?? 'skip'}
+                              onChange={(e) =>
+                                void handlePatch(r.id, { missed_policy: e.target.value })
+                              }
+                              aria-label="Missed policy"
+                            >
+                              <option value="skip">Skip missed slot</option>
+                              <option value="run_once">Run once on wake</option>
+                            </Select>
+                          </label>
+                          <label className="rtn-field">
+                            <span className="rtn-field-label">if already running</span>
+                            <Select
+                              value={r.overlap_policy ?? 'skip'}
+                              onChange={(e) =>
+                                void handlePatch(r.id, { overlap_policy: e.target.value })
+                              }
+                              aria-label="Overlap policy"
+                            >
+                              <option value="skip">Skip overlapping run</option>
+                              <option value="wait">Wait for previous run</option>
+                            </Select>
+                          </label>
+                          <label className="rtn-field">
+                            <span className="rtn-field-label">posts to</span>
+                            <Select
+                              value={r.run_location ?? 'thread'}
+                              onChange={(e) =>
+                                void handlePatch(r.id, { run_location: e.target.value })
+                              }
+                              aria-label="Run location"
+                            >
+                              <option value="thread">Dedicated thread</option>
+                              <option value="main">Main chat</option>
+                            </Select>
+                          </label>
+                        </div>
+
+                        <SectionLabel label="recent runs" count={runs.length} />
+                        {runsErrorById[r.id] ? (
+                          <div
+                            className="rtn-alert"
+                            role="alert"
+                            data-testid={`routine-runs-error-${r.id}`}
+                          >
+                            <span>Run history unavailable: {runsErrorById[r.id]}</span>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => void loadRuns(r.id)}
+                              testId={`routine-runs-retry-${r.id}`}
+                            >
+                              Retry
+                            </Button>
+                          </div>
+                        ) : loadingRunsById[r.id] && runs.length === 0 ? (
+                          <Skeleton variant="rows" rows={2} />
+                        ) : runs.length === 0 ? (
+                          <p className="rtn-muted-note">No runs recorded yet.</p>
+                        ) : (
+                          <div className="rtn-runs-list">
+                            {runs.map((runRow) => {
+                              const summaryText = (runRow.summary || '').trim();
+                              const errorText = (runRow.error || '').trim();
+                              return (
+                                <div key={runRow.id} className="rtn-run-row">
                                   {summaryText ? (
-                                    <div className="cw-mem-val">
+                                    <div className="rtn-run-summary">
                                       <MarkdownText text={summaryText} />
                                     </div>
                                   ) : errorText ? (
-                                    <div className="cw-mem-val cw-inline-alert" role="status">
+                                    <div className="rtn-alert" role="status">
                                       {errorText}
                                     </div>
                                   ) : (
-                                    <div className="cw-mem-val">No summary recorded.</div>
+                                    <div className="rtn-run-summary">No summary recorded.</div>
                                   )}
                                   {summaryText && errorText && (
-                                    <div className="cw-inline-alert" role="status">
+                                    <div className="rtn-alert" role="status">
                                       {errorText}
                                     </div>
                                   )}
-                                  <div className="cw-mem-quote">
-                                    {runRow.status} · {runRow.gate_outcome} · {formatRelativeTime(runRow.triggered_at)}
+                                  <div className="rtn-run-meta">
+                                    {runRow.status} · {runRow.gate_outcome} ·{' '}
+                                    {formatRelativeTime(runRow.triggered_at)}
                                   </div>
                                 </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </article>
-              );
-            })}
-          </section>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </section>
+          </div>
         )}
 
-        {/* Week Calendar View (D5 + V2 dates, today highlight, future scheduled) */}
         {!loading && viewMode === 'calendar' && (
-          <section className="cw-week-cal" data-testid="routines-week-calendar">
+          <section className="rtn-week-cal" data-testid="routines-week-calendar">
             {getCurrentWeekSlots().map((day) => {
-              const dayRoutines = visibleRoutines.filter((r) => routineOccursOnDay(r.schedule, day.key));
+              const dayRoutines = visibleRoutines.filter((r) =>
+                routineOccursOnDay(r.schedule, day.key),
+              );
               return (
                 <div
                   key={day.key}
-                  className={`cw-week-col ${day.isToday ? 'today' : ''}`}
+                  className={`rtn-week-col${day.isToday ? ' rtn-week-col--today' : ''}`}
                   aria-current={day.isToday ? 'date' : undefined}
                   data-testid={`week-col-${day.key}`}
                 >
-                  <div className="cw-week-col-head">
+                  <div className="rtn-week-col-head">
                     <span>{day.label}</span>
-                    <button
-                      type="button"
-                      className="cw-mini-btn"
+                    <Button
+                      variant="ghost"
+                      size="sm"
                       aria-label={`Add routine for ${day.label}`}
                       title={`Add routine for ${day.label}`}
                       onClick={() => openSlotCreator(day.defaultSchedule)}
                     >
                       +
-                    </button>
+                    </Button>
                   </div>
-                  <div className="cw-week-col-body">
+                  <div className="rtn-week-col-body">
                     {dayRoutines.length === 0 ? (
                       <button
                         type="button"
-                        className="cw-week-slot-empty"
+                        className="rtn-week-slot-empty"
                         onClick={() => openSlotCreator(day.defaultSchedule)}
                       >
                         Click to schedule
@@ -868,14 +939,14 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
                         return (
                           <div
                             key={`${day.key}-${r.id}`}
-                            className={`cw-week-event ${r.enabled ? '' : 'paused'}`}
+                            className={`rtn-week-event${r.enabled ? '' : ' rtn-week-event--paused'}`}
                           >
                             <button
                               type="button"
-                              className="cw-week-event-main"
+                              className="rtn-week-event-main"
                               onClick={() => openRoutineFromCalendar(r.id)}
                             >
-                              <div className="cw-week-event-top">
+                              <div className="rtn-week-event-top">
                                 <CoworkerAvatar
                                   coworkerId={cw.id}
                                   name={cw.name}
@@ -884,32 +955,37 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
                                   glyph={cw.avatarGlyph}
                                   size={20}
                                 />
-                                <span className={`cw-status-badge ${badge.cls}`}>{badge.label}</span>
+                                <Badge tone={badge.tone} dot pulse={badge.pulse}>
+                                  {badge.label}
+                                </Badge>
                               </div>
-                              <div className="cw-week-event-title">{r.title_sentence}</div>
-                              <div className="cw-week-event-time">{r.schedule}</div>
+                              <div className="rtn-week-event-title">{r.title_sentence}</div>
+                              <div className="rtn-week-event-time">{r.schedule}</div>
                             </button>
-                            <div className="cw-week-event-actions">
-                              <button
-                                type="button"
-                                className="cw-mini-btn"
+                            <div className="rtn-week-event-actions">
+                              <Button
+                                variant="secondary"
+                                size="sm"
                                 disabled={busyId === r.id}
                                 onClick={() => void handleRunNow(r.id)}
-                                data-testid={`routine-week-run-${r.id}`}
+                                testId={`routine-week-run-${r.id}`}
                               >
                                 Run now
-                              </button>
-                              <label className="cw-switch-label">
-                                <input
-                                  type="checkbox"
-                                  checked={r.enabled}
-                                  disabled={busyId === r.id}
-                                  aria-label={`Toggle ${r.title_sentence}`}
-                                  onChange={(e) => void handlePatch(r.id, { enabled: e.target.checked })}
-                                  data-testid={`routine-week-toggle-${r.id}`}
-                                />
-                                <span>{r.enabled ? 'On' : 'Off'}</span>
-                              </label>
+                              </Button>
+                              <Switch
+                                checked={r.enabled}
+                                disabled={busyId === r.id}
+                                onChange={(checked) => void handlePatch(r.id, { enabled: checked })}
+                                testId={`routine-week-toggle-${r.id}`}
+                                label={
+                                  <>
+                                    <span className="rtn-sr-only">
+                                      Toggle {r.title_sentence}{' '}
+                                    </span>
+                                    {r.enabled ? 'On' : 'Off'}
+                                  </>
+                                }
+                              />
                             </div>
                           </div>
                         );
@@ -922,6 +998,6 @@ export const RoutinesView: React.FC<RoutinesViewProps> = ({ onGoCoworkers }) => 
           </section>
         )}
       </div>
-    </div>
+    </PageFrame>
   );
 };

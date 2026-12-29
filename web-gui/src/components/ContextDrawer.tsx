@@ -1,6 +1,17 @@
 import React, { useState } from 'react';
 import { useSession } from '../api/sessionStore';
 import { CloseIcon, TerminalIcon } from './icons';
+import {
+  Badge,
+  IconButton,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  Tabs,
+} from './kit';
 
 interface ContextDrawerProps {
   isOpen: boolean;
@@ -46,45 +57,44 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({ isOpen, onToggle }
       data-testid="context-drawer"
     >
       <div className="drawer-header">
-        <div className="drawer-tabs">
-          <button
-            type="button"
-            className={`drawer-tab ${activeTab === 'events' ? 'active' : ''}`}
-            onClick={() => setActiveTab('events')}
-            data-testid="drawer-tab-events"
-          >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <TerminalIcon size={12} />
-              Audit &amp; SSE Events ({combinedEvents.length})
-            </span>
-          </button>
-          <button
-            type="button"
-            className={`drawer-tab ${activeTab === 'models' ? 'active' : ''}`}
-            onClick={() => setActiveTab('models')}
-            data-testid="drawer-tab-models"
-          >
-            Models &amp; VRAM ({modelsData?.models.length ?? 0})
-          </button>
-          <button
-            type="button"
-            className={`drawer-tab ${activeTab === 'network' ? 'active' : ''}`}
-            onClick={() => setActiveTab('network')}
-            data-testid="drawer-tab-network"
-          >
-            Network &amp; Approvals ({pendingApprovals.length})
-          </button>
-        </div>
+        <Tabs
+          ariaLabel="Telemetry drawer sections"
+          value={activeTab}
+          onChange={setActiveTab}
+          items={[
+            {
+              id: 'events',
+              label: (
+                <>
+                  <TerminalIcon size={12} /> Audit &amp; SSE Events
+                </>
+              ),
+              badge: combinedEvents.length,
+              testId: 'drawer-tab-events',
+            },
+            {
+              id: 'models',
+              label: 'Models & VRAM',
+              badge: modelsData?.models.length ?? 0,
+              testId: 'drawer-tab-models',
+            },
+            {
+              id: 'network',
+              label: 'Network & Approvals',
+              badge: pendingApprovals.length,
+              testId: 'drawer-tab-network',
+            },
+          ]}
+        />
 
-        <button
-          type="button"
-          className="icon-btn icon-btn-sm"
+        <IconButton
+          label="Close Telemetry Drawer"
+          size="sm"
           onClick={onToggle}
           title="Close Telemetry Drawer (Ctrl+J or Alt+C)"
-          aria-label="Close Telemetry Drawer"
         >
           <CloseIcon size={14} />
-        </button>
+        </IconButton>
       </div>
 
       <div className="drawer-content">
@@ -109,112 +119,108 @@ export const ContextDrawer: React.FC<ContextDrawerProps> = ({ isOpen, onToggle }
         )}
 
         {activeTab === 'models' && (
-          <div className="table-responsive">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Model ID</th>
-                  <th>Role</th>
-                  <th>Multimodal</th>
-                  <th className="num">Size</th>
-                  <th>Residency</th>
-                  <th className="num">GPU VRAM</th>
-                </tr>
-              </thead>
-              <tbody>
-                {!modelsData || modelsData.models.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="text-muted">
-                      No LLM roles configured in sovereign.toml yet.
-                    </td>
-                  </tr>
-                ) : (
-                  modelsData.models.map((m) => {
-                    const vramUsed = modelsData.vram_used_mb ?? status?.vram_used_mb;
-                    const vramTotal = modelsData.vram_total_mb ?? status?.vram_total_mb;
-                    const sizeLabel =
-                      m.size_bytes == null
-                        ? '--'
-                        : m.size_bytes >= 1024 ** 3
-                          ? `${(m.size_bytes / 1024 ** 3).toFixed(2)} GiB`
-                          : `${(m.size_bytes / 1024 ** 2).toFixed(1)} MiB`;
-                    return (
-                      <tr key={`${m.role}-${m.id}`}>
-                        <td className="font-mono">{m.id}</td>
-                        <td>{m.role}</td>
-                        <td>{m.has_mmproj ? 'Yes' : 'No'}</td>
-                        <td className="num tabular">{sizeLabel}</td>
-                        <td>
-                          <span className={`status-tag ${m.resident ? 'status-active' : ''}`}>
-                            {m.resident ? 'Resident' : 'Unloaded'}
-                          </span>
-                        </td>
-                        <td className="num tabular">
-                          {m.resident && vramUsed != null && vramTotal != null
-                            ? `${vramUsed} / ${vramTotal} MiB`
-                            : '--'}
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
+          <Table>
+            <TableHead>
+              <TableRow>
+                <TableHeaderCell>Model ID</TableHeaderCell>
+                <TableHeaderCell>Role</TableHeaderCell>
+                <TableHeaderCell>Multimodal</TableHeaderCell>
+                <TableHeaderCell numeric>Size</TableHeaderCell>
+                <TableHeaderCell>Residency</TableHeaderCell>
+                <TableHeaderCell numeric>GPU VRAM</TableHeaderCell>
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {!modelsData || modelsData.models.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={6} className="text-muted">
+                    No LLM roles configured in sovereign.toml yet.
+                  </TableCell>
+                </TableRow>
+              ) : (
+                modelsData.models.map((m) => {
+                  const vramUsed = modelsData.vram_used_mb ?? status?.vram_used_mb;
+                  const vramTotal = modelsData.vram_total_mb ?? status?.vram_total_mb;
+                  const sizeLabel =
+                    m.size_bytes == null
+                      ? '--'
+                      : m.size_bytes >= 1024 ** 3
+                        ? `${(m.size_bytes / 1024 ** 3).toFixed(2)} GiB`
+                        : `${(m.size_bytes / 1024 ** 2).toFixed(1)} MiB`;
+                  return (
+                    <TableRow key={`${m.role}-${m.id}`}>
+                      <TableCell mono>{m.id}</TableCell>
+                      <TableCell>{m.role}</TableCell>
+                      <TableCell>{m.has_mmproj ? 'Yes' : 'No'}</TableCell>
+                      <TableCell mono numeric>{sizeLabel}</TableCell>
+                      <TableCell>
+                        <Badge tone={m.resident ? 'ok' : 'muted'}>
+                          {m.resident ? 'Resident' : 'Unloaded'}
+                        </Badge>
+                      </TableCell>
+                      <TableCell mono numeric>
+                        {m.resident && vramUsed != null && vramTotal != null
+                          ? `${vramUsed} / ${vramTotal} MiB`
+                          : '--'}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })
+              )}
+            </TableBody>
+          </Table>
         )}
 
         {activeTab === 'network' && (
-          <div className="table-responsive">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Source</th>
-                  <th>Status</th>
-                  <th>Detail</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td className="font-mono">netmon</td>
-                  <td>
-                    <span
-                      className={`status-tag ${
-                        netmon?.net_status.status === 'clean'
-                          ? 'status-done'
-                          : netmon?.net_status.status === 'violation'
-                            ? 'status-failed'
-                            : 'status-pending'
-                      }`}
-                    >
-                      {netmon
-                        ? netmon.net_status.status === 'lan_scoped'
-                          ? 'APPROVED LAN'
-                          : netmon.net_status.status.toUpperCase()
-                        : 'UNAVAILABLE'}
-                    </span>
-                  </td>
-                  <td className="font-mono">
+          <Table>
+            <TableHead>
+              <TableRow>
+                <TableHeaderCell>Source</TableHeaderCell>
+                <TableHeaderCell>Status</TableHeaderCell>
+                <TableHeaderCell>Detail</TableHeaderCell>
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              <TableRow>
+                <TableCell mono>netmon</TableCell>
+                <TableCell>
+                  <Badge
+                    tone={
+                      netmon?.net_status.status === 'clean'
+                        ? 'ok'
+                        : netmon?.net_status.status === 'violation'
+                          ? 'bad'
+                          : 'warn'
+                    }
+                  >
                     {netmon
                       ? netmon.net_status.status === 'lan_scoped'
-                        ? `Approved offline LAN mail connections only (${netmon.net_status.detail.length}); internet blocked · root_pid=${netmon.root_pid}`
-                        : `root_pid=${netmon.root_pid}, observations=${netmon.observations.length}`
-                      : 'Waiting for daemon netmon snapshot'}
-                  </td>
-                </tr>
-                {pendingApprovals.map((apr) => (
-                  <tr key={apr.id}>
-                    <td className="font-mono">{apr.id}</td>
-                    <td>
-                      <span className="status-tag status-pending">APPROVAL</span>
-                    </td>
-                    <td className="font-mono">
-                      {apr.tool} (risk: {apr.risk})
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                        ? 'APPROVED LAN'
+                        : netmon.net_status.status.toUpperCase()
+                      : 'UNAVAILABLE'}
+                  </Badge>
+                </TableCell>
+                <TableCell mono>
+                  {netmon
+                    ? netmon.net_status.status === 'lan_scoped'
+                      ? `Approved offline LAN mail connections only (${netmon.net_status.detail.length}); internet blocked · root_pid=${netmon.root_pid}`
+                      : `root_pid=${netmon.root_pid}, observations=${netmon.observations.length}`
+                    : 'Waiting for daemon netmon snapshot'}
+                </TableCell>
+              </TableRow>
+              {pendingApprovals.map((apr) => (
+                <TableRow key={apr.id}>
+                  <TableCell mono>{apr.id}</TableCell>
+                  <TableCell>
+                    <Badge tone="warn">APPROVAL</Badge>
+                  </TableCell>
+                  <TableCell mono>
+                    {apr.tool} (risk: {apr.risk})
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
         )}
       </div>
     </section>

@@ -95,47 +95,68 @@ async function loadLangExtension(lang: EditorLang): Promise<Extension> {
   }
 }
 
-const darkHighlightStyle = HighlightStyle.define([
-  { tag: tags.meta, color: 'rgb(156, 163, 175)' },
-  { tag: tags.link, textDecoration: 'underline', color: 'rgb(147, 197, 253)' },
-  { tag: tags.heading, textDecoration: 'underline', fontWeight: 'bold', color: 'rgb(216, 180, 254)' },
-  { tag: tags.emphasis, fontStyle: 'italic' },
-  { tag: tags.strong, fontWeight: 'bold' },
-  { tag: tags.strikethrough, textDecoration: 'line-through' },
-  { tag: [tags.keyword, tags.modifier], color: 'rgb(216, 180, 254)' },
-  {
-    tag: [tags.function(tags.variableName), tags.function(tags.propertyName), tags.definition(tags.variableName), tags.macroName],
-    color: 'rgb(147, 197, 253)',
-  },
-  { tag: [tags.typeName, tags.className, tags.namespace], color: 'rgb(110, 231, 183)' },
-  { tag: [tags.string, tags.inserted, tags.special(tags.string)], color: 'rgb(134, 239, 172)' },
-  {
-    tag: [tags.number, tags.atom, tags.bool, tags.literal, tags.labelName],
-    color: 'rgb(252, 211, 77)',
-  },
-  { tag: [tags.operator, tags.punctuation, tags.bracket], color: 'rgb(203, 213, 225)' },
-  { tag: tags.comment, color: 'rgb(156, 163, 175)' },
-  {
-    tag: [
-      tags.variableName,
-      tags.local(tags.variableName),
-      tags.propertyName,
-      tags.definition(tags.propertyName),
-    ],
-    color: 'rgb(229, 231, 235)',
-  },
-  { tag: [tags.invalid, tags.deleted], color: 'rgb(252, 165, 165)' },
-  { tag: [tags.regexp, tags.escape], color: 'rgb(253, 186, 116)' },
-]);
-
-function highlightExtensionForTheme(dark: boolean): Extension {
-  return syntaxHighlighting(dark ? darkHighlightStyle : defaultHighlightStyle, { fallback: true });
+function readCssToken(name: string): string {
+  if (typeof document === 'undefined') return '';
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 }
 
-function isDocumentDarkTheme(): boolean {
-  if (typeof document === 'undefined') return true;
-  const theme = document.documentElement.getAttribute('data-theme');
-  return theme !== 'light';
+function readDocumentTheme(): string {
+  if (typeof document === 'undefined') return 'dark';
+  return document.documentElement.getAttribute('data-theme') || 'dark';
+}
+
+function buildTokenHighlightStyle(): HighlightStyle | null {
+  const accentText = readCssToken('--accent-text');
+  const info = readCssToken('--info');
+  const success = readCssToken('--success');
+  const warning = readCssToken('--warning');
+  const danger = readCssToken('--danger');
+  const text = readCssToken('--text');
+  const text2 = readCssToken('--text-2');
+  const textMuted = readCssToken('--text-muted');
+
+  if (!text || !accentText) return null;
+
+  return HighlightStyle.define([
+    { tag: [tags.meta, tags.comment], color: textMuted || text2 },
+    {
+      tag: [
+        tags.link,
+        tags.function(tags.variableName),
+        tags.function(tags.propertyName),
+        tags.definition(tags.variableName),
+      ],
+      color: info || text,
+    },
+    { tag: tags.link, textDecoration: 'underline' },
+    { tag: tags.heading, textDecoration: 'underline', fontWeight: 'bold', color: accentText },
+    { tag: tags.emphasis, fontStyle: 'italic' },
+    { tag: tags.strong, fontWeight: 'bold' },
+    { tag: tags.strikethrough, textDecoration: 'line-through' },
+    { tag: [tags.keyword, tags.modifier, tags.macroName], color: accentText },
+    { tag: [tags.typeName, tags.className, tags.namespace], color: success || info || text },
+    { tag: [tags.string, tags.inserted, tags.special(tags.string)], color: success || text },
+    {
+      tag: [tags.number, tags.atom, tags.bool, tags.literal, tags.labelName, tags.regexp, tags.escape],
+      color: warning || text,
+    },
+    { tag: [tags.operator, tags.punctuation, tags.bracket], color: text2 || text },
+    {
+      tag: [
+        tags.variableName,
+        tags.local(tags.variableName),
+        tags.propertyName,
+        tags.definition(tags.propertyName),
+      ],
+      color: text,
+    },
+    { tag: [tags.invalid, tags.deleted], color: danger || text },
+  ]);
+}
+
+function highlightExtensionForTheme(): Extension {
+  const style = buildTokenHighlightStyle();
+  return syntaxHighlighting(style ?? defaultHighlightStyle, { fallback: true });
 }
 
 export const CodeEditor: React.FC<CodeEditorProps> = ({
@@ -161,7 +182,8 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
   const onChangeRef = useRef(onChangeContent);
   const onSaveRef = useRef(onSaveTab);
 
-  const [isDark, setIsDark] = useState<boolean>(isDocumentDarkTheme);
+  const [themeName, setThemeName] = useState<string>(readDocumentTheme);
+  const isDark = themeName !== 'light';
 
   useEffect(() => {
     onChangeRef.current = onChangeContent;
@@ -181,10 +203,10 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
   );
   const activeLang: EditorLang = activeTab ? langForFilePath(activeTab.path) : 'plain';
 
-  // Observe root data-theme changes so CodeMirror dark mode & highlight styling stay in sync.
+  // Observe root data-theme changes so CodeMirror dark mode & highlight styling stay in sync across all 3 themes.
   useEffect(() => {
     if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
-    const syncTheme = () => setIsDark(isDocumentDarkTheme());
+    const syncTheme = () => setThemeName(readDocumentTheme());
     syncTheme();
     const obs = new MutationObserver(syncTheme);
     obs.observe(document.documentElement, {
@@ -230,7 +252,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
         indentOnInput(),
         bracketMatching(),
         highlightSelectionMatches(),
-        highlightCompRef.current.of(highlightExtensionForTheme(isDark)),
+        highlightCompRef.current.of(highlightExtensionForTheme()),
         themeCompRef.current.of(EditorView.theme({}, { dark: isDark })),
         langCompRef.current.of([]),
         saveKeyBinding,
@@ -253,17 +275,17 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     };
   }, [Boolean(activeTab)]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Reconfigure darkTheme flag & syntax HighlightStyle dynamically when light/dark toggles.
+  // Reconfigure darkTheme flag & syntax HighlightStyle dynamically whenever data-theme changes.
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({
       effects: [
         themeCompRef.current.reconfigure(EditorView.theme({}, { dark: isDark })),
-        highlightCompRef.current.reconfigure(highlightExtensionForTheme(isDark)),
+        highlightCompRef.current.reconfigure(highlightExtensionForTheme()),
       ],
     });
-  }, [isDark]);
+  }, [isDark, themeName]);
 
   // Sync activeTab content & path into CodeMirror without clobbering active typing cursor.
   useEffect(() => {

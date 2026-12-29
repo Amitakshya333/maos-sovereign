@@ -19,8 +19,8 @@
 }
 
 .visi-picker-orb {
-  width: 112px;
-  height: 112px;
+  width: 64px;
+  height: 64px;
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -237,7 +237,8 @@
 
 .visi-picker-swatch.active {
   border: 2px solid var(--text);
-  box-shadow: 0 0 0 2px var(--accent-subtle);
+  outline: 2px solid var(--accent-subtle);
+  outline-offset: 0;
 }
 
 .visi-picker-swatch-auto {
@@ -299,7 +300,7 @@
 .visi-picker-seg-btn {
   padding: var(--space-4) var(--space-8);
   border: 0;
-  border-radius: calc(var(--radius-btn) - 2px);
+  border-radius: var(--radius-input);
   background: transparent;
   color: var(--text-2);
   font-size: var(--text-xs);
@@ -325,12 +326,12 @@
   }
 
   .visi-picker-orb {
-    width: 112px;
-    height: 112px;
+    width: 64px;
+    height: 64px;
   }
 
   .visi-picker-stage-meta {
-    flex-basis: calc(100% - 124px);
+    flex-basis: calc(100% - 76px);
   }
 
   .visi-picker-test-row,

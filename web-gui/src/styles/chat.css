@@ -100,8 +100,8 @@
 }
 
 .p5-chat-primary {
-  border-color: var(--accent);
-  background: var(--accent);
+  border-color: var(--accent-fill);
+  background: var(--accent-fill);
   color: var(--accent-ink);
 }
 
@@ -118,7 +118,7 @@
 }
 
 .p5-chat-primary:hover {
-  background: var(--accent-hover);
+  background: var(--accent-fill-hover);
 }
 
 .p5-chat button:disabled {
@@ -515,8 +515,18 @@
   background: var(--surface);
 }
 
+.p5-chat-message.assistant {
+  background: var(--canvas);
+}
+
 .p5-chat-message.user {
-  background: var(--surface-raised);
+  background: var(--accent-fill);
+  color: var(--accent-ink);
+}
+
+.p5-chat-message.user .p5-chat-message-meta,
+.p5-chat-message.user .p5-chat-message-meta strong {
+  color: var(--accent-ink);
 }
 
 .p5-chat-message-meta {
@@ -735,6 +745,10 @@
   .p5-chat-timeline {
     scroll-behavior: auto;
   }
+
+  .p5-chat-jump {
+    transition: none;
+  }
 }
 
 .p5-chat-live {
@@ -756,6 +770,7 @@
 .p5-chat-handoff-row {
   margin-bottom: var(--space-6);
   color: var(--text-muted);
+  font-family: var(--font-mono);
   font-size: var(--text-xs);
 }
 
@@ -767,6 +782,12 @@
   border-radius: var(--radius-group);
   padding: var(--space-8);
   background: var(--surface-inset);
+}
+
+.p5-chat-composer:focus-within {
+  border-color: var(--accent-text);
+  outline: var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .p5-chat-textarea {
@@ -1035,4 +1056,27 @@
   .p5-chat-message .p5-chat-artifact {
     flex-wrap: wrap;
   }
+}
+
+/* Moved from layout.css .msg-body block (2143-2164): message-body table/pre
+   overflow for MarkdownText rendered inside .p5-chat-message-body. The
+   layout.css originals stay until G9 cleanup (see G7 report). */
+.p5-chat-message-body {
+  min-width: 0;
+  max-width: min(68ch, 100%);
+}
+
+.p5-chat-message-body a,
+.p5-chat-message-body code {
+  overflow-wrap: anywhere;
+}
+
+.p5-chat-message-body pre,
+.p5-chat-message-body .md-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.p5-chat-message-body table {
+  max-width: 100%;
 }

@@ -2,6 +2,7 @@
 // undo list with countdown + Cancel send, missing-contact inline quick-add, and retry.
 import { useEffect, useState } from 'react';
 import { downloadArtifact } from '../api/client';
+import { Card } from '../components/kit';
 import { MarkdownText } from '../components/MarkdownText';
 import { addContact, fetchArtifactTextPreview } from './ringClient';
 import type {
@@ -176,17 +177,20 @@ export function DoneCard({
 
   if (run_status === 'interrupted' && !done) {
     return (
-      <div className="ring-card" aria-label="Run interrupted">
-        <div className="ring-card-title">INTERRUPTED</div>
-        <div>The app stopped while this run was working. Nothing was lost.</div>
-        <div className="ring-approval-btns">
-          <button type="button" onClick={onDiscard} className="ring-btn">
-            Discard
-          </button>
-          <button type="button" onClick={onResume} className="ring-btn ring-btn-primary">
-            Resume
-          </button>
-        </div>
+      <div aria-label="Run interrupted">
+        <Card className="cw-desk-card" header={<span>INTERRUPTED</span>}>
+          <div className="cw-desk-card-body">
+            <div>The app stopped while this run was working. Nothing was lost.</div>
+            <div className="ring-approval-btns">
+              <button type="button" onClick={onDiscard} className="ring-btn">
+                Discard
+              </button>
+              <button type="button" onClick={onResume} className="ring-btn ring-btn-primary">
+                Resume
+              </button>
+            </div>
+          </div>
+        </Card>
       </div>
     );
   }
@@ -255,8 +259,9 @@ export function DoneCard({
       : allowedDomains.join(', ');
 
   return (
-    <div className="ring-card" aria-label={failed ? 'Run failed' : partial ? 'Run stopped early' : 'Run result'}>
-      <div className="ring-card-title">RESULT</div>
+    <div aria-label={failed ? 'Run failed' : partial ? 'Run stopped early' : 'Run result'}>
+      <Card className="cw-desk-card" header={<span>RESULT</span>}>
+        <div className="cw-desk-card-body">
       <div className="ring-result">
         <MarkdownText text={done.summary} />
       </div>
@@ -424,6 +429,8 @@ export function DoneCard({
           </button>
         </div>
       )}
+        </div>
+      </Card>
     </div>
   );
 }

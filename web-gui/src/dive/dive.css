@@ -47,6 +47,32 @@
   bottom: calc(var(--space-32) * 5 + var(--space-6));
 }
 
+/* In Chat view the composer spans to the bottom-right when the workspace panel is closed;
+ * mirror Code so the idle pill never overlaps chat-send-btn while active cards clear it. */
+.app-root[data-view='chat'] .dv-root-pill:not(:has(.dv-pill-needs-you)) {
+  display: none;
+}
+.app-root[data-view='chat'] .dv-root:has(> .dv-card),
+.app-root[data-view='chat'] .dv-root-pill:has(.dv-pill-needs-you) {
+  bottom: calc(var(--space-32) * 3 + var(--space-24) + var(--space-8));
+}
+
+/* In Coworkers (Ring) and Inbox views at narrow desktop widths (e.g. 1024x700),
+ * prevent the idle pill from covering cw-circle-send-btn or right-edge timestamps. */
+.app-root[data-view='inbox'] .dv-root-pill:not(:has(.dv-pill-needs-you)) {
+  bottom: calc(var(--statusbar-h) + var(--space-8));
+}
+@media (max-width: 1180px) {
+  .app-root[data-view='ring'] .dv-root-pill:not(:has(.dv-pill-needs-you)),
+  .app-root[data-view='inbox'] .dv-root-pill:not(:has(.dv-pill-needs-you)) {
+    display: none;
+  }
+  .app-root[data-view='ring'] .dv-root:has(> .dv-card),
+  .app-root[data-view='ring'] .dv-root-pill:has(.dv-pill-needs-you) {
+    bottom: calc(var(--space-32) * 3 + var(--space-16));
+  }
+}
+
 @keyframes dvPillGreet {
   0% {
     opacity: 0;
@@ -68,13 +94,15 @@
 @keyframes dvPillHalo {
   0%,
   100% {
-    box-shadow: var(--shadow-float), 0 0 0 0 color-mix(in srgb, var(--accent) 0%, transparent);
+    box-shadow: var(--shadow-float);
   }
   30% {
-    box-shadow: var(--shadow-float), 0 0 0 6px color-mix(in srgb, var(--accent) 22%, transparent);
+    box-shadow: var(--shadow-float);
+    border-color: color-mix(in srgb, var(--accent) 72%, var(--border-bright));
   }
   65% {
-    box-shadow: var(--shadow-float), 0 0 0 2px color-mix(in srgb, var(--accent) 10%, transparent);
+    box-shadow: var(--shadow-float);
+    border-color: color-mix(in srgb, var(--accent) 36%, var(--border-bright));
   }
 }
 
@@ -110,9 +138,24 @@
 .dv-pill:hover {
   transform: translateY(-2px) scale(1.02);
   border-color: var(--accent);
-  box-shadow:
-    var(--shadow-float),
-    0 0 0 4px color-mix(in srgb, var(--accent) 16%, transparent);
+  box-shadow: var(--shadow-float);
+}
+
+:root[data-theme='high-contrast'] .dv-pill:hover {
+  background: var(--accent-fill);
+  border-color: var(--accent-fill);
+  color: var(--accent-ink);
+}
+
+:root[data-theme='high-contrast'] .dv-pill:hover .dv-pill-name,
+:root[data-theme='high-contrast'] .dv-pill:hover .dv-pill-hint,
+:root[data-theme='high-contrast'] .dv-pill:hover .dv-pill-fallback {
+  color: var(--accent-ink);
+}
+
+:root[data-theme='high-contrast'] .dv-pill:hover .dv-pill-dot {
+  background: var(--accent-ink);
+  outline-color: color-mix(in srgb, var(--accent-ink) 35%, transparent);
 }
 
 .dv-pill:active {
@@ -173,7 +216,7 @@
 }
 
 .dv-pill-hint {
-  font-size: 11px;
+  font-size: var(--text-xs);
   font-weight: 500;
   color: var(--text-muted);
 }
@@ -184,15 +227,14 @@
   border-radius: var(--radius-pill);
   background: var(--accent);
   margin-left: var(--space-6);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 24%, transparent);
+  outline: 2px solid color-mix(in srgb, var(--accent) 24%, transparent);
   flex: none;
 }
 
 .dv-pill-needs-you {
   border-color: color-mix(in srgb, var(--warning) 58%, var(--border-bright));
-  box-shadow:
-    var(--shadow-float),
-    0 0 0 4px color-mix(in srgb, var(--warning) 18%, transparent);
+  box-shadow: var(--shadow-float);
+  outline: 2px solid color-mix(in srgb, var(--warning) 36%, transparent);
 }
 
 .dv-pill-hint.is-needs-you {
@@ -202,7 +244,7 @@
 
 .dv-pill-dot.is-needs-you {
   background: var(--warning);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--warning) 28%, transparent);
+  outline: 2px solid color-mix(in srgb, var(--warning) 28%, transparent);
 }
 
 :root[data-visi-paused='true'] .dv-pill-intro {
@@ -231,7 +273,7 @@
   flex-direction: column;
   gap: var(--space-12);
   padding: var(--space-16);
-  border-radius: 18px;
+  border-radius: var(--radius-avatar-xl);
   border: 1px solid var(--hairline-strong);
   background: color-mix(in srgb, var(--surface-raised) 96%, transparent);
   backdrop-filter: blur(20px);
@@ -257,7 +299,7 @@
 
 .dv-phase {
   margin-left: auto;
-  font-size: 11px;
+  font-size: var(--text-xs);
   font-weight: 600;
   color: var(--text-muted);
   border: 1px solid var(--hairline);
@@ -519,14 +561,15 @@
   gap: var(--space-6);
   padding: 5px 6px 5px 12px;
   border: 1px solid var(--hairline-strong);
-  border-radius: 14px;
+  border-radius: var(--radius-group);
   background: var(--surface-inset);
   transition: border-color var(--dur-state) var(--ease-standard), box-shadow var(--dur-state) var(--ease-standard);
 }
 
 .dv-composer:focus-within {
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+  outline: 2px solid color-mix(in srgb, var(--accent) 24%, transparent);
+  outline-offset: 0;
 }
 
 .dv-card .dv-composer input.dv-input:not([type='checkbox']):not([type='radio']),
@@ -586,7 +629,7 @@
 .dv-primary-action {
   height: 34px;
   border: 0;
-  border-radius: 10px;
+  border-radius: var(--radius-btn);
   font-size: var(--text-xs);
   font-weight: 600;
   cursor: pointer;
@@ -616,18 +659,19 @@
   border-color: color-mix(in srgb, var(--danger) 55%, transparent);
   background: color-mix(in srgb, var(--danger) 14%, var(--surface-raised));
   color: var(--danger);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 18%, transparent);
+  outline: 2px solid color-mix(in srgb, var(--danger) 24%, transparent);
+  outline-offset: 0;
 }
 
 .dv-primary-action {
   min-width: 58px;
   padding: 0 var(--space-12);
-  background: var(--accent);
+  background: var(--accent-fill);
   color: var(--accent-ink);
 }
 
 .dv-primary-action:hover:not(:disabled) {
-  background: var(--accent-hover);
+  background: var(--accent-fill-hover);
 }
 
 .dv-primary-action.is-stop {
@@ -703,7 +747,7 @@
   align-items: center;
   gap: var(--space-8);
   padding: var(--space-8) var(--space-12);
-  border-radius: 12px;
+  border-radius: var(--radius-group);
   border: 1px solid var(--hairline);
   background: var(--surface);
   color: var(--text);
@@ -728,7 +772,7 @@
   border: 1px solid var(--hairline-strong);
   background: var(--surface-raised);
   color: var(--text-2);
-  font-size: 11px;
+  font-size: var(--text-xs);
   font-weight: 600;
   cursor: pointer;
 }
@@ -809,9 +853,14 @@
 }
 
 .dv-confirm-actions .dv-btn-primary {
-  background: var(--accent);
+  background: var(--accent-fill);
   color: var(--accent-ink);
-  border-color: var(--accent);
+  border-color: var(--accent-fill);
+}
+
+.dv-confirm-actions .dv-btn-primary:hover:not(:disabled) {
+  background: var(--accent-fill-hover);
+  border-color: var(--accent-fill-hover);
 }
 
 .dv-confirm-actions .dv-btn-danger {

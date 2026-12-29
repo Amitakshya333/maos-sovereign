@@ -8,6 +8,7 @@ import type {
   FileOpsPreview,
   Taint,
 } from './ringTypes';
+import { Card, StatusDot } from '../components/kit';
 import { AlertCircleIcon, CheckIcon, CloseIcon, PaperclipIcon } from '../components/icons';
 import { addContact } from './ringClient';
 import './mail.css';
@@ -519,7 +520,6 @@ export function ApprovalCard({
       ref={dialogRef}
       role="region"
       aria-labelledby={titleId}
-      className={isEmail ? 'ring-card ring-approval ring-approval-email' : 'ring-card ring-approval'}
       onKeyDown={(e) => {
         if (e.key === 'Escape') {
           // Esc moves focus to Deny without discarding the card.
@@ -539,9 +539,16 @@ export function ApprovalCard({
         }
       }}
     >
-      <div id={titleId} className="ring-card-title">
-        {isEmail ? 'SEND EMAIL — leaves this computer' : `APPROVE · ${approval.tool.replace(/_/g, ' ')}`}
-      </div>
+      <Card
+        className={isEmail ? 'cw-desk-card ring-approval ring-approval-email' : 'cw-desk-card ring-approval'}
+        header={
+          <span id={titleId} className="cw-desk-card-head-title">
+            <StatusDot tone={isEmail ? 'warn' : 'info'} pulse={!notActive} />
+            <span>{isEmail ? 'SEND EMAIL — leaves this computer' : `APPROVE · ${approval.tool.replace(/_/g, ' ')}`}</span>
+          </span>
+        }
+      >
+      <div className="cw-desk-card-body">
       <div className="ring-approval-summary">{approval.summary}</div>
 
       {fileOps && <FileOpsDiff preview={fileOps} excluded={excluded} onToggle={toggleOp} />}
@@ -665,6 +672,8 @@ export function ApprovalCard({
           </button>
         </div>
       )}
+      </div>
+      </Card>
     </div>
   );
 }

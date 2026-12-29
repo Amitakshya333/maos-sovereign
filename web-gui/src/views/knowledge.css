@@ -1,0 +1,126 @@
+/* G5 Knowledge page layout (Desk). Token values only.
+   The .kpi-strip block in layout.css is intentionally left in place:
+   G5 replaces only this view's usage with the mono label/value row below
+   (G7 owns the remaining .kpi-strip call sites). */
+
+.kb-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-card);
+}
+
+.kb-status-cell {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  flex: 1 1 160px;
+  padding: var(--space-12) var(--space-16);
+  min-width: 0;
+}
+
+.kb-status-cell + .kb-status-cell {
+  border-left: 1px solid var(--hairline);
+}
+
+.kb-status-label {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  text-transform: uppercase;
+}
+
+.kb-status-value {
+  font-family: var(--font-mono);
+  font-size: var(--text-lg);
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.kb-status-value--warn {
+  color: var(--status-amber);
+}
+
+.kb-status-sub {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.kb-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12);
+  flex-wrap: wrap;
+}
+
+.kb-card-title {
+  font-size: var(--text-md);
+  font-weight: var(--weight-label);
+  color: var(--text);
+}
+
+.kb-card-meta {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.kb-form-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}
+
+.kb-form-row .dk-input {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.kb-limit-select {
+  width: 108px;
+  flex-shrink: 0;
+}
+
+.kb-note {
+  margin-top: var(--space-8);
+  padding: var(--space-12);
+  background: var(--surface-inset);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-btn);
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+.kb-note--error {
+  border-color: var(--danger);
+}
+
+.kb-failure-list {
+  margin: var(--space-4) 0 0 var(--space-24);
+  padding: 0;
+  font-size: var(--text-sm);
+}
+
+.kb-state-spaced {
+  margin-top: var(--space-12);
+}
+
+.kb-hit-text {
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+.kb-citation-table-wrap {
+  margin-bottom: var(--space-8);
+}
+
+.kb-citation-snippet-label {
+  margin-bottom: var(--space-4);
+}
+
+.kb-close-btn {
+  flex-shrink: 0;
+}

@@ -2,7 +2,23 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useSession } from '../api/sessionStore';
 import { loadModel } from '../api/client';
 import { VramGauge } from '../components/TelemetryCharts';
-import { AlertCircleIcon, ModelsIcon, RefreshIcon } from '../components/icons';
+import { ModelsIcon, RefreshIcon } from '../components/icons';
+import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  ErrorState,
+  PageFrame,
+  Skeleton,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+} from '../components/kit';
+import './system.css';
 
 function formatBytes(bytes: number | null): string {
   if (bytes == null) return 'N/A';
@@ -58,187 +74,193 @@ export const ModelsView: React.FC = () => {
   const pct = used != null && total != null && total > 0 ? Math.min(100, (used / total) * 100) : null;
 
   return (
-    <div className="view-container" role="tabpanel" aria-label="Models and VRAM View" data-testid="models-view">
-      <div className="view-header">
-        <div style={{ minWidth: 0, flex: '1 1 220px' }}>
-          <h1 className="view-title">Models &amp; VRAM Runtime</h1>
-          <p className="view-desc">
-            Configured local GGUF slots, active <code className="inline-code">llama-server</code> residency, priority GPU queue depth, and live nvidia-smi readings.
-          </p>
-        </div>
-        <button
+    <PageFrame
+      title={<>Models &amp; VRAM Runtime</>}
+      subtitle={
+        <>
+          Configured local GGUF slots, active <code className="inline-code">llama-server</code> residency,
+          priority GPU queue depth, and live nvidia-smi readings.
+        </>
+      }
+      testId="models-view"
+      actions={
+        <Button
           type="button"
-          className="btn-secondary"
+          variant="secondary"
+          size="sm"
+          icon={<RefreshIcon size={14} />}
           onClick={() => void load()}
           disabled={refreshing}
-          data-testid="models-refresh-btn"
+          testId="models-refresh-btn"
         >
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <RefreshIcon size={14} />
-            {refreshing ? 'Refreshing…' : 'Refresh'}
-          </span>
-        </button>
-      </div>
-
+          {refreshing ? 'Refreshing…' : 'Refresh'}
+        </Button>
+      }
+    >
       {error && (
-        <div className="state-box surface-card" data-testid="models-error" style={{ borderColor: 'var(--status-red)' }}>
-          <AlertCircleIcon size={20} className="state-icon" />
-          <div className="state-title" style={{ color: 'var(--status-red)' }}>
-            Model Telemetry Error
-          </div>
-          <p className="state-message">{error}</p>
-        </div>
+        <ErrorState
+          title="Model Telemetry Error"
+          message={error}
+          testId="models-error"
+          onRetry={() => void load()}
+        />
       )}
 
-      <div className="kpi-strip kpi-strip-wide-first surface-card">
-        <div className="kpi-cell">
-          <span className="metric-label">Resident Model</span>
+      <div className="sys-kpi-strip" aria-label="Model and VRAM summary">
+        <div className="sys-kpi">
+          <span className="sys-kpi-label">Resident Model</span>
           <span
-            className="metric-value metric-value-text tabular"
+            className="sys-kpi-value"
             data-testid="models-resident"
             title={modelsData ? (modelsData.model_resident ?? 'IDLE') : undefined}
           >
             {modelsData ? (modelsData.model_resident ?? 'IDLE') : '--'}
           </span>
-          <span className="metric-sub">
+          <span className="sys-kpi-sub">
             {modelsData?.model_role ? `Active role: ${modelsData.model_role}` : 'No model currently loaded'}
           </span>
         </div>
-
-        <div className="kpi-cell">
-          <span className="metric-label">GPU Queue Depth</span>
-          <span className="metric-value tabular">{modelsData ? modelsData.gpu_queue_depth : '--'}</span>
-          <span className="metric-sub">Single-worker priority queue</span>
+        <div className="sys-kpi">
+          <span className="sys-kpi-label">GPU Queue Depth</span>
+          <span className="sys-kpi-value">{modelsData ? modelsData.gpu_queue_depth : '--'}</span>
+          <span className="sys-kpi-sub">Single-worker priority queue</span>
         </div>
-
-        <div className="kpi-cell">
-          <span className="metric-label">VRAM Usage</span>
-          <span className="metric-value tabular">
+        <div className="sys-kpi">
+          <span className="sys-kpi-label">VRAM Usage</span>
+          <span className="sys-kpi-value">
             {used != null && total != null ? `${used} / ${total} MiB` : 'N/A'}
           </span>
-          <span className="metric-sub">
+          <span className="sys-kpi-sub">
             {pct != null ? `${pct.toFixed(1)}% utilization` : 'nvidia-smi telemetry unavailable'}
           </span>
         </div>
-
-        <div className="kpi-cell">
-          <span className="metric-label">Configured Roles</span>
-          <span className="metric-value tabular">{modelsData ? modelsData.models.length : '--'}</span>
-          <span className="metric-sub">Declared in sovereign.toml</span>
+        <div className="sys-kpi">
+          <span className="sys-kpi-label">Configured Roles</span>
+          <span className="sys-kpi-value">{modelsData ? modelsData.models.length : '--'}</span>
+          <span className="sys-kpi-sub">Declared in sovereign.toml</span>
         </div>
       </div>
 
-      <div className="mc-card surface-card" data-testid="models-sharing-note">
-        <span className="metric-sub">
+      <Card testId="models-sharing-note">
+        <p className="sys-note">
           Shared model: Code mode and Specialist automatically share the active text model on 8 GB
           GPUs (or when VRAM cannot hold two models) to avoid swap reloads unless you manually load
           another model below.
-        </span>
-      </div>
+        </p>
+      </Card>
 
-      <section className="mc-card surface-card">
-        <div className="mc-card-header">
-          <h2 className="mc-card-title">Live VRAM Allocation</h2>
-          <span className="text-muted tabular" style={{ fontSize: 12 }}>
-            {used != null && total != null && pct != null
-              ? `${used} MiB / ${total} MiB (${pct.toFixed(1)}%)`
-              : 'Waiting for GPU telemetry'}
-          </span>
-        </div>
+      <Card
+        header={
+          <>
+            <span className="sys-card-title">Live VRAM Allocation</span>
+            <span className="sys-note">
+              {used != null && total != null && pct != null
+                ? `${used} MiB / ${total} MiB (${pct.toFixed(1)}%)`
+                : 'Waiting for GPU telemetry'}
+            </span>
+          </>
+        }
+      >
         <VramGauge
           usedMb={used}
           totalMb={total}
           residentModel={modelsData?.model_resident ?? null}
         />
-      </section>
+      </Card>
 
-      <section className="mc-card surface-card">
-        <div className="mc-card-header">
-          <h2 className="mc-card-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-            <ModelsIcon size={15} />
-            Configured Local Models Manifest
-          </h2>
-        </div>
-
-        {error && !modelsData ? (
-          <div className="text-muted" style={{ fontSize: 12 }}>
-            Unable to inspect configured models until <code className="inline-code">/api/models</code> succeeds.
-          </div>
-        ) : loading && !modelsData ? (
-          <div className="state-box surface-inset" data-testid="models-loading">
-            <ModelsIcon size={24} className="state-icon" />
-            <div className="state-title">Loading Configured Models…</div>
-          </div>
-        ) : !modelsData || modelsData.models.length === 0 ? (
-          <div className="state-box surface-inset" data-testid="models-empty">
-            <ModelsIcon size={24} className="state-icon" />
-            <div className="state-title">No Local GGUF Models Configured</div>
-            <p className="state-message">
-              The daemon started without <code className="inline-code">[models.reasoning]</code>,{' '}
-              <code className="inline-code">[models.code]</code>, or{' '}
-              <code className="inline-code">[models.vision]</code> entries in{' '}
-              <code className="inline-code">sovereign.toml</code>. KB search and audit verification remain active; configure local GGUF paths to enable agent chat.
+      <Card
+        padded={false}
+        header={
+          <span className="sys-card-title">
+            <ModelsIcon size={15} /> Configured Local Models Manifest
+          </span>
+        }
+      >
+        <div style={{ padding: 'var(--space-16)' }}>
+          {error && !modelsData ? (
+            <p className="sys-note">
+              Unable to inspect configured models until <code className="inline-code">/api/models</code> succeeds.
             </p>
-          </div>
-        ) : (
-          <div className="table-responsive">
-            <table className="data-table models-data-table">
-              <thead>
-                <tr>
-                  <th>Model ID</th>
-                  <th>Role</th>
-                  <th>Multimodal (mmproj)</th>
-                  <th className="num">Declared Size</th>
-                  <th>Status</th>
-                  <th>Action</th>
-                </tr>
-              </thead>
-              <tbody>
+          ) : loading && !modelsData ? (
+            <>
+              <Skeleton variant="rows" rows={4} testId="models-loading" />
+              <p className="sys-note">Loading Configured Models…</p>
+            </>
+          ) : !modelsData || modelsData.models.length === 0 ? (
+            <EmptyState
+              testId="models-empty"
+              icon={<ModelsIcon size={24} />}
+              title="No Local GGUF Models Configured"
+              description={
+                <>
+                  The daemon started without <code className="inline-code">[models.reasoning]</code>,{' '}
+                  <code className="inline-code">[models.code]</code>, or{' '}
+                  <code className="inline-code">[models.vision]</code> entries in{' '}
+                  <code className="inline-code">sovereign.toml</code>. KB search and audit verification
+                  remain active; configure local GGUF paths to enable agent chat.
+                </>
+              }
+            />
+          ) : (
+            <Table>
+              <TableHead>
+                <TableRow>
+                  <TableHeaderCell>Model ID</TableHeaderCell>
+                  <TableHeaderCell>Role</TableHeaderCell>
+                  <TableHeaderCell>Multimodal (mmproj)</TableHeaderCell>
+                  <TableHeaderCell numeric>Declared Size</TableHeaderCell>
+                  <TableHeaderCell>Status</TableHeaderCell>
+                  <TableHeaderCell>Action</TableHeaderCell>
+                </TableRow>
+              </TableHead>
+              <TableBody>
                 {modelsData.models.map((m) => (
-                  <tr key={`${m.role}-${m.id}`}>
-                    <td className="font-mono" data-label="Model ID">{m.id}</td>
-                    <td data-label="Role">
-                      <span className="badge">{m.role}</span>
-                    </td>
-                    <td data-label="Multimodal">{m.has_mmproj ? 'Yes' : 'No'}</td>
-                    <td className="num tabular" data-label="Size">{formatBytes(m.size_bytes)}</td>
-                    <td data-label="Status">
-                      <span className={`status-tag ${m.resident ? 'status-done' : ''}`}>
+                  <TableRow key={`${m.role}-${m.id}`}>
+                    <TableCell mono>{m.id}</TableCell>
+                    <TableCell>
+                      <Badge tone="muted">{m.role}</Badge>
+                    </TableCell>
+                    <TableCell>{m.has_mmproj ? 'Yes' : 'No'}</TableCell>
+                    <TableCell mono numeric>{formatBytes(m.size_bytes)}</TableCell>
+                    <TableCell>
+                      <Badge tone={m.resident ? 'ok' : m.available === false ? 'bad' : 'muted'}>
                         {m.available === false ? 'MISSING ON DISK' : m.resident ? 'RESIDENT' : 'UNLOADED'}
-                      </span>
-                    </td>
-                    <td data-label="Action">
+                      </Badge>
+                    </TableCell>
+                    <TableCell>
                       {m.resident ? (
-                        <span className="status-tag status-done">Loaded</span>
+                        <Badge tone="ok">Loaded</Badge>
                       ) : m.available === false ? (
-                        <button
+                        <Button
                           type="button"
-                          className="btn-secondary"
+                          variant="secondary"
+                          size="sm"
                           disabled
-                          data-testid={`models-load-btn-${m.id}`}
+                          testId={`models-load-btn-${m.id}`}
                           title={m.missing_reason ?? 'Model file is missing on disk.'}
                         >
                           Missing
-                        </button>
+                        </Button>
                       ) : (
-                        <button
+                        <Button
                           type="button"
-                          className="btn-secondary"
+                          variant="secondary"
+                          size="sm"
                           disabled={busyModelId === m.id}
                           onClick={() => void handleLoadModel(m.id)}
-                          data-testid={`models-load-btn-${m.id}`}
+                          testId={`models-load-btn-${m.id}`}
                         >
                           {busyModelId === m.id ? 'Loading…' : 'Load'}
-                        </button>
+                        </Button>
                       )}
-                    </td>
-                  </tr>
+                    </TableCell>
+                  </TableRow>
                 ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
-    </div>
+              </TableBody>
+            </Table>
+          )}
+        </div>
+      </Card>
+    </PageFrame>
   );
 };

@@ -25,6 +25,16 @@ import type {
   ProfileEntry,
   RingAgentInfo,
 } from './ringTypes';
+import {
+  Button,
+  EmptyState,
+  IconButton,
+  Input,
+  PageFrame,
+  SectionLabel,
+  Select,
+} from '../components/kit';
+import './memory.css';
 
 export interface MemoryViewProps {
   initialScope?: string; // 'about_me' or a bot_id
@@ -336,29 +346,28 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
     confirmDeleteId === id ? (
       <span className="cw-delete-confirm" data-testid={`mem-del-confirm-${id}`}>
         <span>Delete?</span>
-        <button
-          type="button"
-          className="cw-mini-btn cw-mini-btn-danger"
+        <Button
+          size="sm"
+          variant="danger"
           onClick={() => void handleDelete(id)}
-          data-testid={`mem-del-yes-${id}`}
+          testId={`mem-del-yes-${id}`}
         >
           Confirm
-        </button>
-        <button type="button" className="cw-mini-btn" onClick={() => setConfirmDeleteId(null)}>
+        </Button>
+        <Button size="sm" variant="ghost" onClick={() => setConfirmDeleteId(null)}>
           Cancel
-        </button>
+        </Button>
       </span>
     ) : (
-      <button
-        type="button"
-        className="cw-mini-btn"
+      <Button
+        size="sm"
+        variant="ghost"
+        icon={<TrashIcon size={13} />}
         aria-label={label}
         title={label}
         onClick={() => setConfirmDeleteId(id)}
-        data-testid={`mem-del-${id}`}
-      >
-        <TrashIcon size={13} />
-      </button>
+        testId={`mem-del-${id}`}
+      />
     );
 
   const renderCoworkerRow = (item: MemoryV2Item) => {
@@ -373,20 +382,19 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
               void handleSaveEdit(item.id);
             }}
           >
-            <input
+            <Input
               type="text"
-              className="cw-inbox-field"
               autoFocus
               value={editValue}
               onChange={(e) => setEditValue(e.target.value)}
               aria-label="Edit memory"
             />
-            <button type="submit" className="ring-btn ring-btn-primary">
+            <Button type="submit" size="sm" variant="primary">
               Save
-            </button>
-            <button type="button" className="ring-btn" onClick={() => setEditingId(null)}>
+            </Button>
+            <Button size="sm" variant="secondary" onClick={() => setEditingId(null)}>
               Cancel
-            </button>
+            </Button>
           </form>
         ) : (
           <>
@@ -395,30 +403,30 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
               {item.quote && <div className="cw-mem-quote">“{item.quote}”</div>}
             </div>
             <div className="cw-mem-row-actions">
-              <button
-                type="button"
-                className="cw-mini-btn"
+              <Button
+                size="sm"
+                variant="ghost"
                 onClick={() => void handleToggleInclusion(item)}
                 title={
                   item.inclusion === 'always'
                     ? 'Switch to Used when relevant'
                     : 'Switch to Always used'
                 }
-                data-testid={`mem-toggle-${item.id}`}
+                testId={`mem-toggle-${item.id}`}
               >
                 {item.inclusion === 'always' ? 'Make relevant' : 'Make always'}
-              </button>
-              <button
-                type="button"
-                className="cw-mini-btn"
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
                 onClick={() => {
                   setEditingId(item.id);
                   setEditValue(item.value);
                 }}
-                data-testid={`mem-edit-${item.id}`}
+                testId={`mem-edit-${item.id}`}
               >
                 Edit
-              </button>
+              </Button>
               {renderDeleteControl(item.id, 'Remove memory')}
             </div>
           </>
@@ -439,20 +447,19 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
               void handleSaveEdit(item.id, item);
             }}
           >
-            <input
+            <Input
               type="text"
-              className="cw-inbox-field"
               autoFocus
               value={editValue}
               onChange={(e) => setEditValue(e.target.value)}
               aria-label="Edit profile preference"
             />
-            <button type="submit" className="ring-btn ring-btn-primary">
+            <Button type="submit" size="sm" variant="primary">
               Save
-            </button>
-            <button type="button" className="ring-btn" onClick={() => setEditingId(null)}>
+            </Button>
+            <Button size="sm" variant="secondary" onClick={() => setEditingId(null)}>
               Cancel
-            </button>
+            </Button>
           </form>
         ) : (
           <>
@@ -463,16 +470,16 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
               </div>
             </div>
             <div className="cw-mem-row-actions">
-              <button
-                type="button"
-                className="cw-mini-btn"
+              <Button
+                size="sm"
+                variant="ghost"
                 onClick={() => {
                   setEditingId(item.id);
                   setEditValue(item.value);
                 }}
               >
                 Edit
-              </button>
+              </Button>
               {renderDeleteControl(item.id, 'Remove preference')}
             </div>
           </>
@@ -482,50 +489,42 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
   };
 
   return (
-    <div className="cw-page-scroll" data-testid="memory-view">
-      <div className="cw-page-inner">
-        <header className="cw-mem-head">
-          <div>
-            {onBack && (
-              <button type="button" className="cw-link-inline" onClick={onBack}>
-                ← Back to Coworkers
-              </button>
-            )}
-            <h1 className="cw-inbox-hero-title">What your coworkers know</h1>
-            <p className="cw-inbox-hero-sub">
-              Facts and preferences saved automatically, editable at any time.
-            </p>
-          </div>
-          <div className="cw-mem-head-actions">
-            <button
-              type="button"
-              className="cw-btn"
-              onClick={() => setHistoryOpen(true)}
-              data-testid="memory-history-btn"
+    <PageFrame
+      title="What your coworkers know"
+      subtitle="Facts and preferences saved automatically, editable at any time."
+      testId="memory-view"
+      actions={
+        <>
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={<ClockIcon size={14} />}
+            onClick={() => setHistoryOpen(true)}
+            testId="memory-history-btn"
+          >
+            History
+          </Button>
+          <Button
+            size="sm"
+            variant="primary"
+            icon={<PlusIcon size={14} />}
+            onClick={() => setAddingOpen((v) => !v)}
+            testId="memory-add-btn"
+          >
+            Add memory
+          </Button>
+          <div className="cw-more-anchor mem-more-anchor" ref={moreRef}>
+            <IconButton
+              label="More memory actions"
+              size="sm"
+              title="More actions"
+              aria-expanded={moreOpen}
+              aria-haspopup="menu"
+              onClick={() => setMoreOpen((v) => !v)}
+              testId="memory-more-btn"
             >
-              <ClockIcon size={14} /> History
-            </button>
-            <button
-              type="button"
-              className="cw-btn cw-btn-primary"
-              onClick={() => setAddingOpen((v) => !v)}
-              data-testid="memory-add-btn"
-            >
-              <PlusIcon size={14} /> Add memory
-            </button>
-            <div className="cw-more-anchor" ref={moreRef}>
-              <button
-                type="button"
-                className="cw-btn cw-icon-action-btn"
-                aria-label="More memory actions"
-                title="More actions"
-                aria-expanded={moreOpen}
-                aria-haspopup="menu"
-                onClick={() => setMoreOpen((v) => !v)}
-                data-testid="memory-more-btn"
-              >
-                <MoreDotsIcon size={16} />
-              </button>
+              <MoreDotsIcon size={16} />
+            </IconButton>
               {moreOpen && (
                 <div className="cw-more-menu" role="menu" aria-label="Memory actions">
                   <button
@@ -544,9 +543,19 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
                   </button>
                 </div>
               )}
-            </div>
           </div>
-        </header>
+        </>
+      }
+    >
+      <div className="cw-page-scroll">
+        <div className="cw-page-inner">
+          {onBack && (
+            <div className="mem-back-row">
+              <Button size="sm" variant="ghost" onClick={onBack}>
+                ← Back to Coworkers
+              </Button>
+            </div>
+          )}
 
         {clearConfirm && (
           <div
@@ -563,17 +572,17 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
               ? You can undo this from History.
             </span>
             <div className="cw-mem-row-actions">
-              <button
-                type="button"
-                className="cw-btn cw-btn-danger"
+              <Button
+                size="sm"
+                variant="danger"
                 onClick={() => void handleClearAll()}
-                data-testid="memory-confirm-clear-btn"
+                testId="memory-confirm-clear-btn"
               >
                 Clear {itemCount} {isAboutMe ? (itemCount === 1 ? 'note' : 'notes') : itemCount === 1 ? 'memory' : 'memories'}
-              </button>
-              <button type="button" className="ring-btn" onClick={() => setClearConfirm(false)}>
+              </Button>
+              <Button size="sm" variant="secondary" onClick={() => setClearConfirm(false)}>
                 Cancel
-              </button>
+              </Button>
             </div>
           </div>
         )}
@@ -614,14 +623,13 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
 
         {/* C-08: instant client-side search across this scope's memories */}
         <div className="cw-mem-search-row">
-          <input
+          <Input
             type="search"
-            className="cw-inbox-field"
             placeholder="Search memory..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             aria-label="Search memory"
-            data-testid="memory-search-input"
+            testId="memory-search-input"
           />
         </div>
 
@@ -641,9 +649,9 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
         {errorMsg && (
           <div className="cw-inline-alert" role="alert" data-testid="memory-error">
             <span>{errorMsg}</span>
-            <button
-              type="button"
-              className="cw-mini-btn"
+            <Button
+              size="sm"
+              variant="secondary"
               onClick={() => {
                 if (pendingUndoId) {
                   void handleUndo(pendingUndoId);
@@ -652,19 +660,18 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
                   void loadMemory(scope);
                 }
               }}
-              data-testid="memory-retry-btn"
+              testId="memory-retry-btn"
             >
               Retry
-            </button>
+            </Button>
           </div>
         )}
 
         {/* Inline Add form */}
         {addingOpen && (
           <form className="cw-mem-add-form" onSubmit={(e) => void handleAdd(e)} data-testid="memory-add-form">
-            <input
+            <Input
               type="text"
-              className="cw-inbox-field"
               placeholder="Write something to remember…"
               value={addValue}
               onChange={(e) => setAddValue(e.target.value)}
@@ -672,64 +679,67 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
               autoFocus
             />
             {!isAboutMe && (
-              <select
-                className="cw-inbox-select"
+              <Select
                 value={addInclusion}
                 onChange={(e) => setAddInclusion(e.target.value as MemoryInclusion)}
                 aria-label="When used"
               >
                 <option value="always">Always used</option>
                 <option value="relevant">Used when relevant</option>
-              </select>
+              </Select>
             )}
-            <button type="submit" className="ring-btn ring-btn-primary" disabled={addBusy || !addValue.trim()}>
+            <Button type="submit" size="sm" variant="primary" disabled={addBusy || !addValue.trim()}>
               {addBusy ? 'Saving…' : 'Save'}
-            </button>
-            <button type="button" className="ring-btn" onClick={() => setAddingOpen(false)}>
+            </Button>
+            <Button size="sm" variant="secondary" onClick={() => setAddingOpen(false)}>
               Cancel
-            </button>
+            </Button>
           </form>
         )}
 
         {!loading && isEmpty && !searchNeedle && (
-          <div className="cw-d7-card" data-testid="memory-empty">
-            <h3 className="cw-d7-title">Tell it once. It remembers.</h3>
-            <p className="cw-d7-body">
-              Preferences and working notes saved here carry into future conversations.
-            </p>
-            <button type="button" className="cw-btn cw-btn-primary" onClick={() => setAddingOpen(true)}>
-              Add memory
-            </button>
-          </div>
+          <EmptyState
+            testId="memory-empty"
+            title="Tell it once. It remembers."
+            description="Preferences and working notes saved here carry into future conversations."
+            action={
+              <Button size="sm" variant="primary" onClick={() => setAddingOpen(true)}>
+                Add memory
+              </Button>
+            }
+          />
         )}
 
         {!loading && searchNeedle && !isEmpty && filteredCount === 0 && (
-          <div className="cw-d7-card" data-testid="memory-search-empty">
-            <h3 className="cw-d7-title">No memories match your search.</h3>
-            <p className="cw-d7-body">Try different words, or clear the search to see everything.</p>
-            <button type="button" className="cw-btn" onClick={() => setSearchQuery('')}>
-              Clear search
-            </button>
-          </div>
+          <EmptyState
+            testId="memory-search-empty"
+            title="No memories match your search."
+            description="Try different words, or clear the search to see everything."
+            action={
+              <Button size="sm" variant="secondary" onClick={() => setSearchQuery('')}>
+                Clear search
+              </Button>
+            }
+          />
         )}
 
         {!loading && isAboutMe && filteredAboutMe.length > 0 && (
           <section className="cw-inbox-group" data-testid="memory-group-aboutme">
-            <div className="cw-section-label">ABOUT ME · {filteredAboutMe.length}</div>
+            <SectionLabel label="about me" count={filteredAboutMe.length} />
             <div className="cw-mem-list">{filteredAboutMe.map(renderAboutMeRow)}</div>
           </section>
         )}
 
         {!loading && !isAboutMe && filteredAlways.length > 0 && (
           <section className="cw-inbox-group" data-testid="memory-group-always">
-            <div className="cw-section-label">ALWAYS USED · {filteredAlways.length}</div>
+            <SectionLabel label="always used" count={filteredAlways.length} />
             <div className="cw-mem-list">{filteredAlways.map(renderCoworkerRow)}</div>
           </section>
         )}
 
         {!loading && !isAboutMe && filteredRelevant.length > 0 && (
           <section className="cw-inbox-group" data-testid="memory-group-relevant">
-            <div className="cw-section-label">USED WHEN RELEVANT · {filteredRelevant.length}</div>
+            <SectionLabel label="used when relevant" count={filteredRelevant.length} />
             <div className="cw-mem-list">{filteredRelevant.map(renderCoworkerRow)}</div>
           </section>
         )}
@@ -739,14 +749,14 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
           <div className="cw-toast" role="status" aria-live="polite" data-testid="memory-toast">
             <span>{toast.text}</span>
             {Boolean(toast.journalId) && (
-              <button
-                type="button"
-                className="cw-toast-undo"
+              <Button
+                size="sm"
+                variant="ghost"
                 onClick={() => void handleUndo(toast.journalId)}
-                data-testid="memory-toast-undo"
+                testId="memory-toast-undo"
               >
                 Undo
-              </button>
+              </Button>
             )}
             <button
               type="button"
@@ -780,9 +790,9 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
                   <div className="cw-drawer-title">Memory history</div>
                   <div className="cw-drawer-sub">Undo any recent addition, edit, or removal.</div>
                 </div>
-                <button type="button" className="cw-btn" onClick={() => setHistoryOpen(false)}>
+                <Button size="sm" variant="secondary" onClick={() => setHistoryOpen(false)}>
                   Close
-                </button>
+                </Button>
               </div>
               <div className="cw-drawer-body">
                 {journal.length === 0 ? (
@@ -800,14 +810,14 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
                           </div>
                         </div>
                         {!entry.undone && (
-                          <button
-                            type="button"
-                            className="cw-mini-btn"
+                          <Button
+                            size="sm"
+                            variant="ghost"
                             onClick={() => void handleUndo(entry.journal_id)}
-                            data-testid={`journal-undo-${entry.journal_id}`}
+                            testId={`journal-undo-${entry.journal_id}`}
                           >
                             Undo
-                          </button>
+                          </Button>
                         )}
                       </div>
                     ))}
@@ -817,7 +827,8 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ initialScope, onBack }) 
             </aside>
           </div>
         )}
+        </div>
       </div>
-    </div>
+    </PageFrame>
   );
 };

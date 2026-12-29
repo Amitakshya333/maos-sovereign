@@ -29,10 +29,12 @@ export const ArtifactsIcon: React.FC<IconProps> = ({ size = 17, className }) => 
   </svg>
 );
 
+/** Audit history icon: counter-clockwise arc + clock hands (distinct from RoutinesIcon repeat loop). */
 export const AuditIcon: React.FC<IconProps> = ({ size = 17, className }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
-    <circle cx="12" cy="12" r="9.5" />
-    <polyline points="12 6.5 12 12 15.5 14" />
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+    <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+    <polyline points="3 3 3 8 8 8" />
+    <polyline points="12 7 12 12 15.5 14" />
   </svg>
 );
 
@@ -190,24 +192,105 @@ export const SearchIcon: React.FC<IconProps> = ({ size = 14, className }) => (
   </svg>
 );
 
+/** Routines icon: recurring cycle loop (distinct from ClockIcon and AuditIcon). */
 export const RoutinesIcon: React.FC<IconProps> = ({ size = 18, className }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
-    <circle cx="12" cy="12" r="9" />
-    <polyline points="12 7 12 12 15.5 14" />
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+    <polyline points="17 2 21 6 17 10" />
+    <path d="M3 11V9a3 3 0 0 1 3-3h15" />
+    <polyline points="7 22 3 18 7 14" />
+    <path d="M21 13v2a3 3 0 0 1-3 3H3" />
   </svg>
 );
 
 export const InboxIcon: React.FC<IconProps> = ({ size = 18, className }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
     <polyline points="22 12 16 12 14 15 10 15 8 12 2 12" />
     <path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
   </svg>
 );
 
 export const LibraryIcon: React.FC<IconProps> = ({ size = 18, className }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
     <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
     <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+  </svg>
+);
+
+/** Mail icon: sealed envelope (distinct from InboxIcon tray and AtSignIcon). */
+export const MailIcon: React.FC<IconProps> = ({ size = 18, className }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+    <rect x="2.5" y="4.5" width="19" height="15" rx="2" />
+    <polyline points="3.5 6 12 13 20.5 6" />
+  </svg>
+);
+
+/** Contacts icon: person address card (distinct from CoworkersIcon and KnowledgeIcon). */
+export const ContactsIcon: React.FC<IconProps> = ({ size = 18, className }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+    <rect x="3" y="4" width="18" height="16" rx="2" />
+    <circle cx="10" cy="10.5" r="2.25" />
+    <path d="M6.5 16.5a3.5 3.5 0 0 1 7 0" />
+    <line x1="15.5" y1="9.5" x2="18.5" y2="9.5" />
+    <line x1="15.5" y1="13" x2="18.5" y2="13" />
+  </svg>
+);
+
+/** Vault icon: locked safe/archive box (distinct from LibraryIcon, FilesIcon, ArtifactsIcon). */
+export const VaultIcon: React.FC<IconProps> = ({ size = 18, className }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+    <rect x="4" y="10.5" width="16" height="10.5" rx="2" />
+    <path d="M8 10.5V7.5a4 4 0 0 1 8 0v3" />
+    <circle cx="12" cy="15.5" r="1.4" />
+  </svg>
+);
+
+/** Memory icon: stacked horizontal layers (distinct from VaultIcon, LibraryIcon, KnowledgeIcon). */
+export const MemoryIcon: React.FC<IconProps> = ({ size = 18, className }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+    <polygon points="12 3 2.5 8 12 13 21.5 8 12 3" />
+    <polyline points="2.5 12.5 12 17.5 21.5 12.5" />
+    <polyline points="2.5 17 12 22 21.5 17" />
+  </svg>
+);
+
+/** Files icon: clean folder silhouette (distinct from LibraryIcon book and EvidenceIcon sheet). */
+export const FilesIcon: React.FC<IconProps> = ({ size = 18, className }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+    <path d="M3 6.5a2 2 0 0 1 2-2h4.2l2 2.5H19a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+  </svg>
+);
+
+/** System icon: three horizontal tuning sliders (distinct from ModelsIcon CPU and MonitorIcon pulse). */
+export const SystemIcon: React.FC<IconProps> = ({ size = 18, className }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+    <line x1="4" y1="6.5" x2="20" y2="6.5" />
+    <line x1="4" y1="12" x2="20" y2="12" />
+    <line x1="4" y1="17.5" x2="20" y2="17.5" />
+    <circle cx="9" cy="6.5" r="2" />
+    <circle cx="15.5" cy="12" r="2" />
+    <circle cx="10.5" cy="17.5" r="2" />
+  </svg>
+);
+
+/** Coworkers icon: overlapping team pair (distinct from ContactsIcon single card). */
+export const CoworkersIcon: React.FC<IconProps> = ({ size = 18, className }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+    <circle cx="9" cy="8.5" r="3.2" />
+    <path d="M2.5 19.5a6.5 6.5 0 0 1 13 0" />
+    <circle cx="16.5" cy="9.5" r="2.5" />
+    <path d="M16 14.2a5.2 5.2 0 0 1 5.5 5.3" />
+  </svg>
+);
+
+/** Activity icon: timeline ledger rows (distinct from RoutinesIcon loop and AuditIcon history clock). */
+export const ActivityIcon: React.FC<IconProps> = ({ size = 18, className }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+    <circle cx="5" cy="6.5" r="1.4" />
+    <circle cx="5" cy="12" r="1.4" />
+    <circle cx="5" cy="17.5" r="1.4" />
+    <line x1="9.5" y1="6.5" x2="20" y2="6.5" />
+    <line x1="9.5" y1="12" x2="20" y2="12" />
+    <line x1="9.5" y1="17.5" x2="17" y2="17.5" />
   </svg>
 );
 

@@ -1,17 +1,27 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import { useSession } from './api/sessionStore';
 import { verifyAudit } from './api/client';
-import { VIEW_NAV_ITEMS } from './components/ActivityBar';
+import { BrandMark } from './components/BrandMark';
 import { CommandOverlay, type CommandOverlayMode } from './components/CommandOverlay';
 import { ContextDrawer } from './components/ContextDrawer';
 import { Header } from './components/Header';
 import { IconRail } from './components/IconRail';
+import { Button, Card, Input, PageFrame, Skeleton, Tabs } from './components/kit';
+import {
+  VIEW_NAV_ITEMS,
+  getPlaceForView,
+  getVisiblePlaces,
+  getVisibleTabsForPlace,
+} from './components/nav';
 import { StatusBar } from './components/StatusBar';
 import { useTheme } from './components/ThemeContext';
 import type { ActiveView } from './types';
 import { useDisplayPrefs } from './ring/displayPrefs';
 import { getRingConfig } from './ring/ringClient';
 import { getCodeConfig } from './code/codeClient';
+import { DiveIslandHost } from './dive/DiveIsland';
+import './styles/shell.css';
+
 const CodeView = lazy(() => import('./code/CodeView').then((m) => ({ default: m.CodeView })));
 const CompanyVaultView = lazy(() => import('./ring/CompanyVaultView').then((m) => ({ default: m.CompanyVaultView })));
 const CreateCoworkerView = lazy(() => import('./ring/CreateCoworkerView').then((m) => ({ default: m.CreateCoworkerView })));
@@ -33,7 +43,6 @@ const EvidenceView = lazy(() => import('./views/EvidenceView').then((m) => ({ de
 const KnowledgeView = lazy(() => import('./views/KnowledgeView').then((m) => ({ default: m.KnowledgeView })));
 const ModelsView = lazy(() => import('./views/ModelsView').then((m) => ({ default: m.ModelsView })));
 const MonitorView = lazy(() => import('./views/MonitorView').then((m) => ({ default: m.MonitorView })));
-import { DiveIslandHost } from './dive/DiveIsland';
 
 const VALID_VIEWS: readonly ActiveView[] = VIEW_NAV_ITEMS.map((v) => v.id);
 
@@ -67,9 +76,7 @@ export function App() {
     [ringOn, codeOn],
   );
   const navIds = useMemo<readonly ActiveView[]>(() => navItems.map((v) => v.id), [navItems]);
-  const [isMobile, setIsMobile] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth <= 900 : false,
-  );
+  const visiblePlaces = useMemo(() => getVisiblePlaces(ringOn, codeOn), [ringOn, codeOn]);
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [overlayMode, setOverlayMode] = useState<CommandOverlayMode | null>(null);
   const [tokenDraft, setTokenDraft] = useState<string>('');
@@ -83,13 +90,11 @@ export function App() {
     pendingApprovals,
   } = useSession();
 
-  useEffect(() => {
-    const mq = window.matchMedia('(max-width: 900px)');
-    const onChange = () => setIsMobile(mq.matches);
-    onChange();
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
-  }, []);
+  const activePlace = useMemo(() => getPlaceForView(activeView), [activeView]);
+  const visiblePlaceTabs = useMemo(
+    () => getVisibleTabsForPlace(activePlace, displayPrefs.developerMode, ringOn, codeOn),
+    [activePlace, displayPrefs.developerMode, ringOn, codeOn],
+  );
 
   const selectView = useCallback(
     (view: ActiveView) => {
@@ -222,14 +227,19 @@ export function App() {
         setOverlayMode('switch');
         return;
       }
+      if (mod && !e.shiftKey && !e.altKey && e.key === ',') {
+        e.preventDefault();
+        selectView('settings');
+        return;
+      }
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
-      if (e.altKey && !e.ctrlKey && !e.metaKey && /^[0-9]$/.test(e.key)) {
-        const target = navItems.find((v) => v.shortcut === `Alt+${e.key}`);
+      if (e.altKey && !e.ctrlKey && !e.metaKey && /^[1-7]$/.test(e.key)) {
+        const target = visiblePlaces.find((p) => p.shortcut === `Alt+${e.key}`);
         if (target) {
           e.preventDefault();
-          selectView(target.id);
+          selectView(target.defaultView);
           return;
         }
       }
@@ -252,7 +262,7 @@ export function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectView, toggleTheme, navItems]);
+  }, [selectView, toggleTheme, visiblePlaces]);
 
   // Bridge actions emitted by the standalone Sovereign Island (#/notch) into the main window.
   useEffect(() => {
@@ -371,143 +381,175 @@ export function App() {
   };
 
   return (
-    <div className="app-root cw-app-root" data-rail={isMobile ? 'compact' : 'rail'} data-ring={ringOn ? 'on' : 'off'} data-code={codeOn ? 'on' : 'off'} data-view={activeView}>
+    <div
+      className="app-root cw-app-root"
+      data-rail="rail"
+      data-ring={ringOn ? 'on' : 'off'}
+      data-code={codeOn ? 'on' : 'off'}
+      data-view={activeView}
+    >
       <div className="app-shell">
         <Header
           activeView={activeView}
           onSelectView={selectView}
+          ringAvailable={ringOn}
+        />
+
+        {authNeeded ? (
+          <main className="dk-auth-shell" role="main">
+            <Card className="dk-auth-card" testId="token-banner">
+              <form className="dk-auth-form" onSubmit={handleSaveToken}>
+                <div className="dk-auth-header">
+                  <BrandMark size={20} />
+                  <h1 className="dk-auth-title">Connect to local daemon</h1>
+                </div>
+                <p className="dk-auth-copy">
+                  {authError ?? 'Enter daemon session token from data_dir/daemon.token:'}
+                </p>
+                <div className="dk-auth-controls">
+                  <Input
+                    type="password"
+                    mono
+                    className="dk-auth-input"
+                    placeholder="Paste daemon session token…"
+                    value={tokenDraft}
+                    onChange={(e) => setTokenDraft(e.target.value)}
+                    testId="token-input"
+                  />
+                  <Button type="submit" variant="primary" testId="token-connect-btn">
+                    Connect
+                  </Button>
+                </div>
+              </form>
+            </Card>
+          </main>
+        ) : (
+          <div className="app-body">
+            <IconRail
+              activeView={activeView}
+              ringAvailable={ringOn}
+              codeAvailable={codeOn}
+              needsYouCount={pendingApprovals.length}
+              onSelectView={selectView}
+              onOpenSovereignty={() => window.dispatchEvent(new CustomEvent('maos:open-sovereignty'))}
+            />
+
+            <div className="app-center">
+              {visiblePlaceTabs.length >= 2 && (
+                <div className="dk-place-tabs">
+                  <Tabs
+                    items={visiblePlaceTabs.map((tab) => ({
+                      id: tab.id,
+                      label: tab.label,
+                      testId: `place-tab-${tab.id}`,
+                    }))}
+                    value={activeView}
+                    onChange={selectView}
+                    ariaLabel={`${activePlace.label} views`}
+                    testId="place-tabs"
+                  />
+                </div>
+              )}
+
+              <main className="app-workspace" role="main">
+                <Suspense
+                  fallback={
+                    <PageFrame title={activePlace.label} wide>
+                      <Skeleton variant="rows" rows={6} />
+                    </PageFrame>
+                  }
+                >
+                  {activeView === 'ring' && <RingWorkspaceView />}
+                  {activeView === 'code' && <CodeView />}
+                  {activeView === 'routines' && <RoutinesView onGoCoworkers={() => selectView('ring')} />}
+                  {activeView === 'inbox' && (
+                    <InboxView
+                      onGoCoworkers={(botId, threadId) => {
+                        if (botId) window.localStorage.setItem('maos:cw:active-bot', botId);
+                        if (threadId) window.localStorage.setItem('maos:cw:active-thread', threadId);
+                        selectView('ring');
+                      }}
+                    />
+                  )}
+                  {activeView === 'mail' && (
+                    <MailView
+                      onGoCoworkers={(prompt) => {
+                        window.localStorage.setItem('maos:cw:draft-prompt', prompt);
+                        selectView('ring');
+                      }}
+                    />
+                  )}
+                  {activeView === 'contacts' && <ContactsView />}
+                  {activeView === 'memory' && (
+                    <MemoryView
+                      initialScope={memoryScope}
+                      onBack={() => selectView('ring')}
+                    />
+                  )}
+                  {activeView === 'library' && <LibraryView onGoCoworkers={() => selectView('ring')} />}
+                  {activeView === 'vault' && (
+                    <CompanyVaultView
+                      onAskAboutNote={(notePath, title) => {
+                        window.localStorage.setItem('maos:cw:active-bot', 'librarian');
+                        window.localStorage.setItem(
+                          'maos:cw:draft-prompt',
+                          `Summarize the Company Vault note "${title}" (${notePath}) and highlight its key findings.`,
+                        );
+                        selectView('ring');
+                      }}
+                    />
+                  )}
+                  {activeView === 'settings' && (
+                    <SettingsView
+                      onOpenOnboarding={() => selectView('onboarding')}
+                      onOpenVault={() => selectView('vault')}
+                      onOpenMemory={() => selectView('memory')}
+                      onOpenRoutines={() => selectView('routines')}
+                    />
+                  )}
+                  {activeView === 'onboarding' && (
+                    <OnboardingWizardView
+                      onComplete={() => selectView('ring')}
+                      onBack={() => selectView('ring')}
+                    />
+                  )}
+                  {activeView === 'create-coworker' && (
+                    <CreateCoworkerView
+                      onCreated={(cw) => {
+                        window.localStorage.setItem('maos:cw:active-bot', cw.id);
+                        selectView('ring');
+                      }}
+                      onCancel={() => selectView('ring')}
+                      onOpenOnboarding={() => selectView('onboarding')}
+                    />
+                  )}
+                  {activeView === 'chat' && <ChatView />}
+                  {activeView === 'cockpit' && <CockpitView />}
+                  {activeView === 'knowledge' && <KnowledgeView />}
+                  {activeView === 'monitor' && <MonitorView />}
+                  {activeView === 'audit' && <AuditView />}
+                  {activeView === 'evidence' && <EvidenceView />}
+                  {activeView === 'approvals' && <ApprovalsView />}
+                  {activeView === 'artifacts' && <ArtifactsView />}
+                  {activeView === 'models' && <ModelsView />}
+                </Suspense>
+              </main>
+
+              {displayPrefs.developerMode && (
+                <ContextDrawer
+                  isOpen={drawerOpen}
+                  onToggle={() => setDrawerOpen((prev) => !prev)}
+                />
+              )}
+            </div>
+          </div>
+        )}
+
+        <StatusBar
+          onSelectView={selectView}
           drawerOpen={drawerOpen}
           onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
         />
-
-        {authNeeded && (
-          <form className="token-banner surface-card" onSubmit={handleSaveToken} data-testid="token-banner">
-            <span className="token-banner-badge">Auth Required</span>
-            <span className="token-banner-text">
-              {authError ?? 'Enter daemon session token from data_dir/daemon.token:'}
-            </span>
-            <input
-              type="password"
-              className="input"
-              style={{ maxWidth: 300 }}
-              placeholder="Paste daemon session token…"
-              value={tokenDraft}
-              onChange={(e) => setTokenDraft(e.target.value)}
-              data-testid="token-input"
-            />
-            <button type="submit" className="btn-primary" data-testid="token-connect-btn">
-              Connect
-            </button>
-          </form>
-        )}
-
-        <div className="app-body">
-          <IconRail
-            activeView={activeView}
-            ringAvailable={ringOn}
-            codeAvailable={codeOn}
-            needsYouCount={pendingApprovals.length}
-            isDrawerOpen={drawerOpen}
-            onSelectView={selectView}
-            onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
-            onOpenSovereignty={() => window.dispatchEvent(new CustomEvent('maos:open-sovereignty'))}
-          />
-
-          <div className="app-center">
-            <main className="app-workspace" role="main">
-              <Suspense
-                fallback={
-                  <div className="view-loading" style={{ padding: 24, color: 'var(--text-muted)' }}>
-                    Loading…
-                  </div>
-                }
-              >
-              {activeView === 'ring' && <RingWorkspaceView />}
-              {activeView === 'code' && <CodeView />}
-              {activeView === 'routines' && <RoutinesView onGoCoworkers={() => selectView('ring')} />}
-              {activeView === 'inbox' && (
-                <InboxView
-                  onGoCoworkers={(botId, threadId) => {
-                    if (botId) window.localStorage.setItem('maos:cw:active-bot', botId);
-                    if (threadId) window.localStorage.setItem('maos:cw:active-thread', threadId);
-                    selectView('ring');
-                  }}
-                />
-              )}
-              {activeView === 'mail' && (
-                <MailView
-                  onGoCoworkers={(prompt) => {
-                    window.localStorage.setItem('maos:cw:draft-prompt', prompt);
-                    selectView('ring');
-                  }}
-                />
-              )}
-              {activeView === 'contacts' && <ContactsView />}
-              {activeView === 'memory' && (
-                <MemoryView
-                  initialScope={memoryScope}
-                  onBack={() => selectView('ring')}
-                />
-              )}
-              {activeView === 'library' && <LibraryView onGoCoworkers={() => selectView('ring')} />}
-              {activeView === 'vault' && (
-                <CompanyVaultView
-                  onAskAboutNote={(notePath, title) => {
-                    window.localStorage.setItem('maos:cw:active-bot', 'librarian');
-                    window.localStorage.setItem(
-                      'maos:cw:draft-prompt',
-                      `Summarize the Company Vault note "${title}" (${notePath}) and highlight its key findings.`,
-                    );
-                    selectView('ring');
-                  }}
-                />
-              )}
-              {activeView === 'settings' && (
-                <SettingsView
-                  onOpenOnboarding={() => selectView('onboarding')}
-                  onOpenVault={() => selectView('vault')}
-                  onOpenMemory={() => selectView('memory')}
-                  onOpenRoutines={() => selectView('routines')}
-                />
-              )}
-              {activeView === 'onboarding' && (
-                <OnboardingWizardView
-                  onComplete={() => selectView('ring')}
-                  onBack={() => selectView('ring')}
-                />
-              )}
-              {activeView === 'create-coworker' && (
-                <CreateCoworkerView
-                  onCreated={(cw) => {
-                    window.localStorage.setItem('maos:cw:active-bot', cw.id);
-                    selectView('ring');
-                  }}
-                  onCancel={() => selectView('ring')}
-                  onOpenOnboarding={() => selectView('onboarding')}
-                />
-              )}
-              {activeView === 'chat' && <ChatView />}
-              {activeView === 'cockpit' && <CockpitView />}
-              {activeView === 'knowledge' && <KnowledgeView />}
-              {activeView === 'monitor' && <MonitorView />}
-              {activeView === 'audit' && <AuditView />}
-              {activeView === 'evidence' && <EvidenceView />}
-              {activeView === 'approvals' && <ApprovalsView />}
-              {activeView === 'artifacts' && <ArtifactsView />}
-              {activeView === 'models' && <ModelsView />}
-              </Suspense>
-            </main>
-
-            {displayPrefs.developerMode && (
-              <ContextDrawer
-                isOpen={drawerOpen}
-                onToggle={() => setDrawerOpen((prev) => !prev)}
-              />
-            )}
-          </div>
-        </div>
-
-        {displayPrefs.developerMode && <StatusBar />}
       </div>
 
       <DiveIslandHost />

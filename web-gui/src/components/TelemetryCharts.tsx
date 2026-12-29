@@ -1,4 +1,5 @@
 import React from 'react';
+import '../views/system.css';
 
 export interface AllocationSegment {
   id: string;
@@ -136,7 +137,7 @@ export const VramGauge: React.FC<{
             cy="50"
             r={radius}
             fill="none"
-            stroke="var(--border)"
+            stroke="var(--text-muted)"
             strokeWidth="7"
           />
           <circle
@@ -146,12 +147,12 @@ export const VramGauge: React.FC<{
             fill="none"
             stroke={
               statusTone === 'crimson'
-                ? 'var(--status-red)'
+                ? 'var(--danger)'
                 : statusTone === 'amber'
-                  ? 'var(--status-amber)'
+                  ? 'var(--warning)'
                   : statusTone === 'emerald'
-                    ? 'var(--status-green)'
-                    : 'var(--text-dim)'
+                    ? 'var(--success)'
+                    : 'var(--text-muted)'
             }
             strokeWidth="7"
             strokeLinecap="round"
@@ -175,12 +176,12 @@ export const VramGauge: React.FC<{
         </div>
         <div className="vram-gauge-specs tabular">
           <div className="vram-spec-row">
-            <span className="text-dim">Allocated</span>
+            <span className="text-muted">Allocated</span>
             <span>{valid ? `${usedMb} / ${totalMb} MiB` : 'Unavailable'}</span>
           </div>
           {freeMb != null && (
             <div className="vram-spec-row">
-              <span className="text-dim">Headroom</span>
+              <span className="text-muted">Headroom</span>
               <span>{freeMb} MiB free</span>
             </div>
           )}

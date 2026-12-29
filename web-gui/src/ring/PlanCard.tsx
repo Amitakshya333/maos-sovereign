@@ -2,15 +2,15 @@
 // (never leak raw {{slots.*}}), typed slot editors (vpath_dir/enum/contact),
 // and step/intent editing.
 import { useEffect, useState } from 'react';
+import { Card, StatusDot } from '../components/kit';
 import { editPlan } from './ringClient';
 import type { RingContact, RingPlan, RingPlanSlotInfo } from './ringTypes';
 
-function glyph(status: string): string {
-  if (status === 'done') return '✓';
-  if (status === 'running' || status === 'waiting_approval') return '…';
-  if (status === 'failed' || status === 'denied') return '✕';
-  if (status === 'skipped' || status === 'skipped_dry_run') return '–';
-  return '○';
+function statusTone(status: string): 'ok' | 'info' | 'bad' | 'muted' {
+  if (status === 'done') return 'ok';
+  if (status === 'running' || status === 'waiting_approval') return 'info';
+  if (status === 'failed' || status === 'denied') return 'bad';
+  return 'muted';
 }
 
 function instanceOf(stepId: string): string | null {
@@ -133,8 +133,10 @@ export function PlanCard({
 
   if (collapsed) {
     return (
-      <div className="ring-card ring-plan" aria-label={`Plan: ${done} of ${plan.steps.length} steps done`}>
-        <div className="ring-card-title">PLAN · {done}/{plan.steps.length} ✓</div>
+      <div aria-label={`Plan: ${done} of ${plan.steps.length} steps done`}>
+        <Card className="cw-desk-card ring-plan" header={<span>PLAN · {done}/{plan.steps.length}</span>}>
+          <span className="sr-only">{done} of {plan.steps.length} steps done</span>
+        </Card>
       </div>
     );
   }
@@ -260,15 +262,21 @@ export function PlanCard({
   };
 
   return (
-    <div className="ring-card ring-plan" aria-label={`Plan: ${done} of ${plan.steps.length} steps done`}>
-      <div className="ring-card-title">
-        PLAN · {done}/{plan.steps.length}
-        {canEdit && run_id && !editing && (
-          <button type="button" onClick={() => onEditableChange(true)} className="ring-btn ring-plan-edit-btn">
-            Edit
-          </button>
-        )}
-      </div>
+    <div aria-label={`Plan: ${done} of ${plan.steps.length} steps done`}>
+      <Card
+        className="cw-desk-card ring-plan"
+        header={
+          <>
+            <span>PLAN · {done}/{plan.steps.length}</span>
+            {canEdit && run_id && !editing && (
+              <button type="button" onClick={() => onEditableChange(true)} className="ring-btn ring-plan-edit-btn">
+                Edit
+              </button>
+            )}
+          </>
+        }
+      >
+      <div className="cw-desk-card-body">
       {saveError && (
         <div role="alert" className="ring-error">
           {saveError}
@@ -313,7 +321,10 @@ export function PlanCard({
                   aria-label={`Step ${i + 1} of ${plan.steps.length}, ${safeTitle}, ${s.status}`}
                 >
                   <span aria-hidden="true" className="ring-plan-glyph">
-                    {glyph(gone ? 'skipped' : s.status)}
+                    <StatusDot
+                      tone={statusTone(gone ? 'skipped' : s.status)}
+                      pulse={!gone && (s.status === 'running' || s.status === 'waiting_approval')}
+                    />
                   </span>
                   {s.status === 'pending' ? (
                     <>
@@ -392,7 +403,10 @@ export function PlanCard({
                 aria-label={`Step ${i + 1} of ${plan.steps.length}, ${safeTitle}, ${s.status}`}
               >
                 <span aria-hidden="true" className="ring-plan-glyph">
-                  {glyph(s.status)}
+                  <StatusDot
+                    tone={statusTone(s.status)}
+                    pulse={s.status === 'running' || s.status === 'waiting_approval'}
+                  />
                 </span>
                 <span className="ring-plan-title">{safeTitle}</span>
                 {needsYou && <span className="ring-needs-you">⚠ needs you</span>}
@@ -402,6 +416,8 @@ export function PlanCard({
           })}
         </ul>
       )}
+      </div>
+      </Card>
     </div>
   );
 }

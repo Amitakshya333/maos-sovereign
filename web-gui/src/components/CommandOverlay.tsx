@@ -4,6 +4,7 @@
 // have a single source of truth.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { verifyAudit } from '../api/client';
+import { useDisplayPrefs, type ToolActivityDisplay } from '../ring/displayPrefs';
 import {
   getVaultTree,
   listLibraryFiles,
@@ -31,6 +32,9 @@ import {
   type VaultNoteRef,
 } from './commandPaletteData';
 import { SearchIcon } from './icons';
+import { Kbd } from './kit';
+import { useTheme } from './ThemeContext';
+import '../styles/commandPalette.css';
 
 export type CommandOverlayMode = 'switch' | 'palette';
 
@@ -43,6 +47,12 @@ interface CommandOverlayProps {
 }
 
 const PAUSED_ROUTINES_KEY = 'maos:cmd:paused-routines';
+const TOOL_ACTIVITY_ORDER: readonly ToolActivityDisplay[] = ['off', 'summary', 'full'];
+
+function nextToolActivity(current: ToolActivityDisplay): ToolActivityDisplay {
+  const idx = TOOL_ACTIVITY_ORDER.indexOf(current);
+  return TOOL_ACTIVITY_ORDER[(idx + 1) % TOOL_ACTIVITY_ORDER.length];
+}
 
 function readPausedRoutineIds(): string[] {
   try {
@@ -78,6 +88,47 @@ function flattenVaultNotes(nodes: readonly VaultTreeNode[], out: VaultNoteRef[],
   }
 }
 
+function groupLabelFor(item: PaletteItem): string {
+  if (item.group) return item.group;
+  switch (item.kind) {
+    case 'view':
+      return 'go to';
+    case 'thread':
+      return 'threads';
+    case 'routine':
+      return 'routines';
+    case 'note':
+      return 'vault';
+    case 'file':
+      return 'files';
+    case 'shortcut':
+      return 'shortcuts';
+    default:
+      return 'actions';
+  }
+}
+
+interface GroupedItems {
+  group: string;
+  entries: Array<{ item: PaletteItem; index: number }>;
+}
+
+function groupItems(items: readonly PaletteItem[]): GroupedItems[] {
+  const groups: GroupedItems[] = [];
+  const indexByGroup = new Map<string, number>();
+  items.forEach((item, index) => {
+    const group = groupLabelFor(item);
+    const existing = indexByGroup.get(group);
+    if (existing !== undefined) {
+      groups[existing].entries.push({ item, index });
+    } else {
+      indexByGroup.set(group, groups.length);
+      groups.push({ group, entries: [{ item, index }] });
+    }
+  });
+  return groups;
+}
+
 export const CommandOverlay: React.FC<CommandOverlayProps> = ({
   mode,
   navItems,
@@ -85,6 +136,8 @@ export const CommandOverlay: React.FC<CommandOverlayProps> = ({
   onSelectView,
   onToggleTheme,
 }) => {
+  const { theme, setTheme } = useTheme();
+  const [displayPrefs, setDisplayPrefs] = useDisplayPrefs();
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const [threads, setThreads] = useState<RingThreadSummary[]>([]);
@@ -93,6 +146,7 @@ export const CommandOverlay: React.FC<CommandOverlayProps> = ({
   const [recentFiles, setRecentFiles] = useState<RecentFileRef[]>([]);
   const [pausedRoutineIds, setPausedRoutineIds] = useState<string[]>(readPausedRoutineIds);
   const inputRef = useRef<HTMLInputElement>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -167,6 +221,18 @@ export const CommandOverlay: React.FC<CommandOverlayProps> = ({
     () => ({
       onSelectView: (viewId) => onSelectView(viewId as ActiveView),
       onToggleTheme,
+      onSetTheme: (nextTheme) => setTheme(nextTheme),
+      currentTheme: theme,
+      displayPrefs,
+      onToggleDeveloperMode: () => {
+        setDisplayPrefs({ developerMode: !displayPrefs.developerMode });
+      },
+      onToggleReasoning: () => {
+        setDisplayPrefs({ reasoning: displayPrefs.reasoning === 'on' ? 'off' : 'on' });
+      },
+      onCycleToolActivity: () => {
+        setDisplayPrefs({ toolActivity: nextToolActivity(displayPrefs.toolActivity) });
+      },
       onNewThread: () => {
         try {
           window.localStorage.setItem('maos:cw:new-thread', '1');
@@ -238,7 +304,17 @@ export const CommandOverlay: React.FC<CommandOverlayProps> = ({
         onSelectView('library');
       },
     }),
-    [onSelectView, onToggleTheme, routines, pausedRoutineIds, selectThread],
+    [
+      onSelectView,
+      onToggleTheme,
+      setTheme,
+      theme,
+      displayPrefs,
+      setDisplayPrefs,
+      routines,
+      pausedRoutineIds,
+      selectThread,
+    ],
   );
 
   const items = useMemo<PaletteItem[]>(() => {
@@ -257,35 +333,64 @@ export const CommandOverlay: React.FC<CommandOverlayProps> = ({
   }, [mode, destinations, threads, routines, vaultNotes, recentFiles, pausedRoutineIds, deps]);
 
   const visible = useMemo(() => filterAndRankCommandItems(items, query), [items, query]);
+  const grouped = useMemo(
+    () => (query.trim().length === 0 ? groupItems(visible) : null),
+    [visible, query],
+  );
 
   useEffect(() => {
     setActiveIndex(0);
   }, [query, mode]);
+
+  useEffect(() => {
+    optionRefs.current[activeIndex]?.scrollIntoView({ block: 'nearest' });
+  }, [activeIndex]);
 
   const runItem = (item: PaletteItem) => {
     onClose();
     item.run();
   };
 
+  const renderOption = (item: PaletteItem, index: number) => (
+    <button
+      key={item.id}
+      ref={(el) => {
+        optionRefs.current[index] = el;
+      }}
+      type="button"
+      role="option"
+      aria-selected={index === activeIndex}
+      className={`dk-cmd-item${index === activeIndex ? ' active' : ''}`}
+      onClick={() => runItem(item)}
+      onMouseEnter={() => setActiveIndex(index)}
+    >
+      <span className="dk-cmd-item-label">{item.label}</span>
+      <span className="dk-cmd-item-right">
+        {item.hint ? <span className="dk-cmd-item-hint">{item.hint}</span> : null}
+        {item.shortcut ? <Kbd>{item.shortcut}</Kbd> : null}
+      </span>
+    </button>
+  );
+
   return (
     <div
-      className="command-overlay-backdrop"
+      className="dk-cmd-backdrop"
       data-testid="command-overlay"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <div
-        className="command-overlay-panel surface-card"
+        className="dk-cmd-panel"
         role="dialog"
         aria-modal="true"
         aria-label={mode === 'switch' ? 'Quick switcher' : 'Command palette'}
       >
-        <div className="command-input-row">
-          <SearchIcon size={15} className="command-input-icon" />
+        <div className="dk-cmd-input-row">
+          <SearchIcon size={15} className="dk-cmd-input-icon" />
           <input
             ref={inputRef}
-            className="command-input"
+            className="dk-cmd-input"
             data-testid="command-input"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -310,27 +415,39 @@ export const CommandOverlay: React.FC<CommandOverlayProps> = ({
             placeholder={mode === 'switch' ? 'Switch or search…' : 'Type a command…'}
             aria-label={mode === 'switch' ? 'Quick switcher search' : 'Command search'}
           />
-          <kbd className="command-kbd">Esc</kbd>
+          <Kbd>Esc</Kbd>
         </div>
-        <div className="command-list" role="listbox" aria-label="Commands">
+        <div className="dk-cmd-list" role="listbox" aria-label="Commands">
           {visible.length === 0 ? (
-            <div className="command-empty">No matches</div>
-          ) : (
-            visible.map((item, i) => (
-              <button
-                key={item.id}
-                type="button"
-                role="option"
-                aria-selected={i === activeIndex}
-                className={`command-item${i === activeIndex ? ' active' : ''}`}
-                onClick={() => runItem(item)}
-                onMouseEnter={() => setActiveIndex(i)}
-              >
-                <span className="command-item-label">{item.label}</span>
-                {item.hint ? <span className="command-item-hint tabular">{item.hint}</span> : null}
-              </button>
+            <div className="dk-cmd-empty">No matches</div>
+          ) : grouped ? (
+            grouped.map((g) => (
+              <div key={g.group} className="dk-cmd-group" role="group" aria-label={g.group}>
+                <div className="dk-cmd-group-label" aria-hidden="true">
+                  {g.group}
+                </div>
+                {g.entries.map(({ item, index }) => renderOption(item, index))}
+              </div>
             ))
+          ) : (
+            visible.map((item, i) => renderOption(item, i))
           )}
+        </div>
+        <div className="dk-cmd-footer" aria-hidden="true">
+          <div className="dk-cmd-footer-hints">
+            <span className="dk-cmd-footer-pair">
+              <Kbd>↑↓</Kbd>
+              <span>move</span>
+            </span>
+            <span className="dk-cmd-footer-pair">
+              <Kbd>↵</Kbd>
+              <span>open</span>
+            </span>
+          </div>
+          <span className="dk-cmd-footer-pair">
+            <Kbd>Esc</Kbd>
+            <span>close</span>
+          </span>
         </div>
       </div>
     </div>

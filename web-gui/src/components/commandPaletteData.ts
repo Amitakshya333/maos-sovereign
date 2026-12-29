@@ -12,24 +12,45 @@ export interface AppDestination {
 
 export const APP_DESTINATIONS: readonly AppDestination[] = [
   { id: 'ring', label: 'Coworkers', shortLabel: 'Coworkers', group: 'Operations', shortcut: 'Alt+1', keywords: 'home team agents' },
-  { id: 'code', label: 'Code', shortLabel: 'Code', group: 'Operations', shortcut: '', keywords: 'editor ide terminal files' },
-  { id: 'routines', label: 'Routines', shortLabel: 'Routines', group: 'Operations', shortcut: 'Alt+2', keywords: 'schedule cron automations' },
+  { id: 'code', label: 'Code', shortLabel: 'Code', group: 'Operations', shortcut: 'Alt+2', keywords: 'editor ide terminal files' },
   { id: 'inbox', label: 'Inbox', shortLabel: 'Inbox', group: 'Operations', shortcut: 'Alt+3', keywords: 'approvals messages triage' },
-  { id: 'mail', label: 'Mail', shortLabel: 'Mail', group: 'Operations', shortcut: '', keywords: 'email messages folders inbox sent' },
+  { id: 'routines', label: 'Routines', shortLabel: 'Routines', group: 'Operations', shortcut: 'Alt+4', keywords: 'schedule cron automations' },
+  { id: 'mail', label: 'Mail', shortLabel: 'Mail', group: 'Operations', shortcut: 'Alt+5', keywords: 'email messages folders inbox sent' },
   { id: 'contacts', label: 'Contacts', shortLabel: 'Contacts', group: 'Operations', shortcut: '', keywords: 'address book people email addresses' },
-  { id: 'audit', label: 'Activity', shortLabel: 'Activity', group: 'Governance', shortcut: 'Alt+4', keywords: 'audit ledger verify chain' },
-  { id: 'library', label: 'Library', shortLabel: 'Library', group: 'Intelligence', shortcut: 'Alt+5', keywords: 'files deliverables documents' },
-  { id: 'vault', label: 'Company vault', shortLabel: 'Vault', group: 'Intelligence', shortcut: 'Alt+6', keywords: 'notes wiki obsidian graph' },
+  { id: 'library', label: 'Library', shortLabel: 'Library', group: 'Intelligence', shortcut: 'Alt+6', keywords: 'files deliverables documents' },
+  { id: 'vault', label: 'Company vault', shortLabel: 'Vault', group: 'Intelligence', shortcut: '', keywords: 'notes wiki obsidian graph' },
   { id: 'memory', label: 'Memory', shortLabel: 'Memory', group: 'Intelligence', shortcut: '', keywords: 'facts preferences journal' },
-  { id: 'settings', label: 'Settings', shortLabel: 'Settings', group: 'Governance', shortcut: '', keywords: 'config preferences notch island hotkey' },
-  { id: 'chat', label: 'Chat', shortLabel: 'Chat', group: 'Operations', shortcut: 'Alt+7', keywords: 'messages llm' },
-  { id: 'cockpit', label: 'Agent Cockpit', shortLabel: 'Cockpit', group: 'Operations', shortcut: '', keywords: 'orchestration' },
-  { id: 'evidence', label: 'Evidence Workbench', shortLabel: 'Evidence', group: 'Operations', shortcut: 'Alt+8', keywords: 'citations provenance' },
-  { id: 'knowledge', label: 'Knowledge Search', shortLabel: 'Knowledge', group: 'Intelligence', shortcut: 'Alt+9', keywords: 'rag fts vector index' },
-  { id: 'models', label: 'Models & VRAM', shortLabel: 'Models', group: 'Intelligence', shortcut: 'Alt+0', keywords: 'gpu gguf switch load' },
-  { id: 'approvals', label: 'Approvals Queue', shortLabel: 'Approvals', group: 'Governance', shortcut: '', keywords: 'gates confirm pending' },
-  { id: 'artifacts', label: 'Artifacts Store', shortLabel: 'Artifacts', group: 'Governance', shortcut: '', keywords: 'outputs exports' },
+  { id: 'knowledge', label: 'Knowledge Search', shortLabel: 'Knowledge', group: 'Intelligence', shortcut: '', keywords: 'rag fts vector index' },
+  { id: 'audit', label: 'Activity', shortLabel: 'Activity', group: 'Governance', shortcut: 'Alt+7', keywords: 'audit ledger verify chain system' },
+  { id: 'models', label: 'Models & VRAM', shortLabel: 'Models', group: 'Intelligence', shortcut: '', keywords: 'gpu gguf switch load' },
   { id: 'monitor', label: 'Network Monitor', shortLabel: 'Monitor', group: 'Governance', shortcut: '', keywords: 'privacy netmon audit external' },
+  { id: 'artifacts', label: 'Artifacts Store', shortLabel: 'Artifacts', group: 'Governance', shortcut: '', keywords: 'outputs exports' },
+  { id: 'approvals', label: 'Approvals Queue', shortLabel: 'Approvals', group: 'Governance', shortcut: '', keywords: 'gates confirm pending' },
+  { id: 'evidence', label: 'Evidence Workbench', shortLabel: 'Evidence', group: 'Operations', shortcut: '', keywords: 'citations provenance' },
+  { id: 'cockpit', label: 'Agent Cockpit', shortLabel: 'Cockpit', group: 'Operations', shortcut: '', keywords: 'orchestration' },
+  { id: 'chat', label: 'Chat', shortLabel: 'Chat', group: 'Operations', shortcut: '', keywords: 'messages llm' },
+  { id: 'settings', label: 'Settings', shortLabel: 'Settings', group: 'Governance', shortcut: 'Ctrl+,', keywords: 'config preferences notch island hotkey' },
+];
+
+export interface ShortcutRef {
+  id: string;
+  label: string;
+  shortcut: string;
+  viewId?: string;
+}
+
+export const KEYBOARD_SHORTCUTS: readonly ShortcutRef[] = [
+  { id: 'shortcut-coworkers', label: 'Coworkers', shortcut: 'Alt+1', viewId: 'ring' },
+  { id: 'shortcut-code', label: 'Code', shortcut: 'Alt+2', viewId: 'code' },
+  { id: 'shortcut-inbox', label: 'Inbox', shortcut: 'Alt+3', viewId: 'inbox' },
+  { id: 'shortcut-routines', label: 'Routines', shortcut: 'Alt+4', viewId: 'routines' },
+  { id: 'shortcut-mail', label: 'Mail', shortcut: 'Alt+5', viewId: 'mail' },
+  { id: 'shortcut-library', label: 'Library', shortcut: 'Alt+6', viewId: 'library' },
+  { id: 'shortcut-system', label: 'System', shortcut: 'Alt+7', viewId: 'audit' },
+  { id: 'shortcut-settings', label: 'Settings', shortcut: 'Ctrl+,', viewId: 'settings' },
+  { id: 'shortcut-switcher', label: 'Quick switcher', shortcut: 'Ctrl+K' },
+  { id: 'shortcut-palette', label: 'Command palette', shortcut: 'Ctrl+Shift+P' },
+  { id: 'shortcut-close', label: 'Close dialog', shortcut: 'Esc' },
 ];
 
 export interface CoworkerRef {
@@ -109,9 +130,21 @@ export function parseCoworkerHandoff(
   return null;
 }
 
+export interface DisplayPrefSnapshot {
+  developerMode: boolean;
+  reasoning: 'off' | 'on';
+  toolActivity: 'off' | 'summary' | 'full';
+}
+
 export interface CommandItemDeps {
   onSelectView: (viewId: string) => void;
   onToggleTheme: () => void;
+  onSetTheme?: (theme: 'dark' | 'light' | 'high-contrast') => void;
+  currentTheme?: 'dark' | 'light' | 'high-contrast';
+  displayPrefs?: DisplayPrefSnapshot;
+  onToggleDeveloperMode?: () => void;
+  onToggleReasoning?: () => void;
+  onCycleToolActivity?: () => void;
   onNewThread: () => void;
   onNewRoutine: () => void;
   onOpenSettings: () => void;
@@ -128,9 +161,11 @@ export interface CommandItemDeps {
 
 export interface PaletteItem {
   id: string;
-  kind: 'action' | 'view' | 'thread' | 'routine' | 'note' | 'file';
+  kind: 'action' | 'view' | 'thread' | 'routine' | 'note' | 'file' | 'shortcut';
   label: string;
   hint?: string;
+  group?: string;
+  shortcut?: string;
   keywords?: string;
   run: () => void;
 }
@@ -141,10 +176,13 @@ export function buildQuickActions(input: {
   deps: CommandItemDeps;
 }): PaletteItem[] {
   const { routines, pausedRoutineIds, deps } = input;
+  const activeTheme = deps.currentTheme;
+  const prefs = deps.displayPrefs;
   const actions: PaletteItem[] = [
     {
       id: 'action-new-routine',
       kind: 'action',
+      group: 'actions',
       label: 'New routine…',
       hint: 'Routines',
       keywords: 'create schedule automation cron',
@@ -153,6 +191,7 @@ export function buildQuickActions(input: {
     {
       id: 'action-undo-last',
       kind: 'action',
+      group: 'actions',
       label: 'Undo last action',
       hint: 'Rollback',
       keywords: 'revert journal restore',
@@ -163,6 +202,7 @@ export function buildQuickActions(input: {
           {
             id: 'action-resume-paused-routines',
             kind: 'action' as const,
+            group: 'actions',
             label: `Resume paused routines (${pausedRoutineIds.length})`,
             hint: 'Routines',
             keywords: 'unpause enable routines',
@@ -173,6 +213,7 @@ export function buildQuickActions(input: {
     {
       id: 'action-pause-all-routines',
       kind: 'action',
+      group: 'actions',
       label: 'Pause all routines',
       hint: 'Routines',
       keywords: 'disable stop schedule',
@@ -181,6 +222,7 @@ export function buildQuickActions(input: {
     {
       id: 'action-switch-model',
       kind: 'action',
+      group: 'actions',
       label: 'Switch model…',
       hint: 'Models & VRAM',
       keywords: 'qwen gemma gpu gguf',
@@ -189,6 +231,7 @@ export function buildQuickActions(input: {
     {
       id: 'action-verify-audit',
       kind: 'action',
+      group: 'actions',
       label: 'Verify audit chain',
       hint: 'Activity',
       keywords: 'integrity ledger check hash',
@@ -197,47 +240,140 @@ export function buildQuickActions(input: {
     {
       id: 'action-new-thread',
       kind: 'action',
+      group: 'actions',
       label: 'New thread',
       hint: 'Coworkers',
       keywords: 'start chat conversation',
       run: () => deps.onNewThread(),
     },
     {
-      id: 'action-toggle-theme',
-      kind: 'action',
-      label: 'Toggle theme',
-      hint: 'Appearance',
-      keywords: 'light dark mode',
-      run: () => deps.onToggleTheme(),
-    },
-    {
       id: 'action-open-settings',
       kind: 'action',
+      group: 'actions',
       label: 'Open settings',
       hint: 'Settings',
+      shortcut: 'Ctrl+,',
       keywords: 'preferences island hotkey',
       run: () => deps.onOpenSettings(),
     },
     {
       id: 'action-copy-window-info',
       kind: 'action',
+      group: 'actions',
       label: 'Copy window info',
       hint: 'Diagnostics',
       keywords: 'clipboard viewport userAgent',
       run: () => deps.onCopyWindowInfo(),
     },
+    {
+      id: 'action-toggle-theme',
+      kind: 'action',
+      group: 'appearance',
+      label: 'Toggle theme',
+      hint: activeTheme ? `Current: ${activeTheme}` : 'Appearance',
+      keywords: 'light dark mode appearance',
+      run: () => deps.onToggleTheme(),
+    },
   ];
+
+  if (deps.onSetTheme) {
+    const onSetTheme = deps.onSetTheme;
+    actions.push(
+      {
+        id: 'action-theme-dark',
+        kind: 'action',
+        group: 'appearance',
+        label: 'Theme: Dark',
+        hint: activeTheme === 'dark' ? 'active' : 'Appearance',
+        keywords: 'theme dark mode appearance obsidian',
+        run: () => onSetTheme('dark'),
+      },
+      {
+        id: 'action-theme-light',
+        kind: 'action',
+        group: 'appearance',
+        label: 'Theme: Light',
+        hint: activeTheme === 'light' ? 'active' : 'Appearance',
+        keywords: 'theme light mode appearance',
+        run: () => onSetTheme('light'),
+      },
+      {
+        id: 'action-theme-high-contrast',
+        kind: 'action',
+        group: 'appearance',
+        label: 'Theme: High contrast',
+        hint: activeTheme === 'high-contrast' ? 'active' : 'Appearance',
+        keywords: 'theme high contrast accessibility appearance',
+        run: () => onSetTheme('high-contrast'),
+      },
+    );
+  }
+
+  if (deps.onToggleDeveloperMode) {
+    const onToggleDeveloperMode = deps.onToggleDeveloperMode;
+    actions.push({
+      id: 'action-toggle-dev-mode',
+      kind: 'action',
+      group: 'display',
+      label: 'Toggle developer mode',
+      hint: prefs ? (prefs.developerMode ? 'on' : 'off') : 'Display',
+      keywords: 'developer mode debug status bar drawer advanced',
+      run: () => onToggleDeveloperMode(),
+    });
+  }
+
+  if (deps.onToggleReasoning) {
+    const onToggleReasoning = deps.onToggleReasoning;
+    actions.push({
+      id: 'action-toggle-reasoning',
+      kind: 'action',
+      group: 'display',
+      label: 'Toggle reasoning display',
+      hint: prefs ? prefs.reasoning : 'Display',
+      keywords: 'reasoning thinking display show hide',
+      run: () => onToggleReasoning(),
+    });
+  }
+
+  if (deps.onCycleToolActivity) {
+    const onCycleToolActivity = deps.onCycleToolActivity;
+    actions.push({
+      id: 'action-cycle-tool-activity',
+      kind: 'action',
+      group: 'display',
+      label: 'Toggle tool activity display',
+      hint: prefs ? prefs.toolActivity : 'Display',
+      keywords: 'tool activity off summary full display',
+      run: () => onCycleToolActivity(),
+    });
+  }
 
   for (const r of routines) {
     actions.push({
       id: `action-run-routine-${r.id}`,
       kind: 'routine',
+      group: 'routines',
       label: `Run ${r.title_sentence} now`,
       hint: r.schedule ? `Routine · ${r.schedule}` : 'Routine',
       keywords: `routine ${r.title_sentence} execute`,
       run: () => deps.onRunRoutineNow(r.id),
     });
   }
+
+  for (const sc of KEYBOARD_SHORTCUTS) {
+    actions.push({
+      id: sc.id,
+      kind: 'shortcut',
+      group: 'shortcuts',
+      label: sc.label,
+      shortcut: sc.shortcut,
+      keywords: `shortcut key keyboard ${sc.shortcut} ${sc.label}`,
+      run: () => {
+        if (sc.viewId) deps.onSelectView(sc.viewId);
+      },
+    });
+  }
+
   return actions;
 }
 
@@ -254,32 +390,37 @@ export function buildPaletteItems(input: {
   const viewItems: PaletteItem[] = destinations.map((v) => ({
     id: `view-${v.id}`,
     kind: 'view',
+    group: 'go to',
     label: v.label,
-    hint: v.shortcut || v.group,
+    hint: v.group,
+    shortcut: v.shortcut || undefined,
     keywords: v.keywords,
     run: () => deps.onSelectView(v.id),
   }));
   const threadItems: PaletteItem[] = threads.map((t) => ({
     id: `thread-${t.thread_id}`,
     kind: 'thread',
+    group: 'threads',
     label: t.title?.trim() ? t.title.trim() : 'Untitled thread',
-    hint: 'Thread · Coworkers',
+    hint: 'Coworkers',
     keywords: t.bot_id ?? '',
     run: () => deps.onSelectThread(t.thread_id, t.bot_id ?? undefined),
   }));
   const noteItems: PaletteItem[] = vaultNotes.map((n) => ({
     id: `note-${n.path}`,
     kind: 'note',
+    group: 'vault',
     label: n.title?.trim() ? n.title.trim() : n.path,
-    hint: `Vault · ${n.path}`,
+    hint: n.path,
     keywords: n.path,
     run: () => deps.onOpenVaultNote(n.path),
   }));
   const fileItems: PaletteItem[] = recentFiles.map((f) => ({
     id: `file-${f.path}`,
     kind: 'file',
+    group: 'files',
     label: f.name,
-    hint: `Library · ${f.path}`,
+    hint: f.path,
     keywords: f.path,
     run: () => deps.onOpenLibraryFile(f.path),
   }));
@@ -290,12 +431,14 @@ export function buildPaletteItems(input: {
 function scoreMatch(item: PaletteItem, q: string): number {
   const label = item.label.toLowerCase();
   const hint = (item.hint ?? '').toLowerCase();
+  const group = (item.group ?? '').toLowerCase();
+  const shortcut = (item.shortcut ?? '').toLowerCase();
   const kw = (item.keywords ?? '').toLowerCase();
   if (label === q) return 1000;
   if (label.startsWith(q)) return 850 - label.length * 0.1;
   if (label.includes(` ${q}`)) return 700;
   if (label.includes(q)) return 600;
-  if (hint.startsWith(q) || hint.includes(q)) return 420;
+  if (hint.startsWith(q) || hint.includes(q) || group.includes(q) || shortcut.includes(q)) return 420;
   if (kw.includes(q)) return 320;
   // Ordered subsequence fallback
   let qi = 0;

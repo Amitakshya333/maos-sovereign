@@ -1,6 +1,7 @@
 // Thinking accordion + upgraded ToolChips (full redacted args/preview/duration)
 // + draft/verified streaming status.
 import { useState } from 'react';
+import { StatusDot } from '../components/kit';
 import { plainProgressText, plainToolLabel } from './coworkerHelpers';
 import type { FeedEntry, ThinkingEntry } from './ringReducer';
 
@@ -49,7 +50,10 @@ function ToolChip({
         onClick={() => setExpanded((v) => !v)}
         className="ring-tool-chip-btn"
       >
-        <span aria-hidden="true">{status === 'running' ? '…' : status === 'done' ? '✓' : '✕'}</span>
+        <StatusDot
+          tone={status === 'done' ? 'ok' : status === 'running' ? 'info' : 'bad'}
+          pulse={status === 'running'}
+        />
         <span>{expanded ? '▾' : '▸'} {label}</span>
         {typeof duration_ms === 'number' && (
           <span className="ring-muted tabular">{duration_ms}ms</span>

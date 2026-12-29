@@ -1,0 +1,278 @@
+/* G9: sole-owner base rules moved verbatim from ring.css (Desk overrides follow). */
+.cw-segmented {
+  display: inline-flex;
+  padding: var(--space-2);
+  border-radius: var(--radius-btn);
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  gap: var(--space-2);
+}
+.cw-seg-btn {
+  padding: var(--space-4) var(--space-12);
+  border-radius: var(--radius-input);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-label);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.cw-vault-shell {
+  height: 100%;
+  display: grid;
+  grid-template-columns: 270px minmax(0, 1fr) 280px;
+  min-height: 0;
+  background: var(--canvas);
+}
+.cw-vault-side, .cw-vault-inspector {
+  border-right: 1px solid var(--hairline-strong);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.cw-vault-inspector {
+  border-right: none;
+  border-left: 1px solid var(--hairline-strong);
+  padding: var(--space-16);
+  gap: var(--space-16);
+  overflow-y: auto;
+}
+.cw-vault-side-top {
+  padding: var(--space-12);
+  border-bottom: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+.cw-vault-side-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+}
+.cw-vault-side-scroll {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: var(--space-12);
+}
+.cw-vault-scope-group {
+  margin-bottom: var(--space-12);
+}
+.cw-vault-node-kind {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+.cw-vault-node-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cw-vault-search-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  margin-bottom: var(--space-12);
+}
+.cw-vault-search-input {
+  width: 100%;
+  padding-left: var(--space-32);
+}
+.cw-vault-hit {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+.cw-vault-hit-title {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-label);
+}
+.cw-vault-center {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+.cw-vault-toolbar {
+  padding: var(--space-12) var(--space-24);
+  border-bottom: 1px solid var(--hairline-strong);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+}
+.cw-vault-toolbar .cw-segmented {
+  flex-shrink: 0;
+}
+.cw-vault-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: var(--space-24);
+}
+.cw-vault-frontmatter {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+  margin-bottom: var(--space-16);
+}
+.cw-vault-graph-wrap {
+  border-radius: var(--radius-group);
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  overflow: hidden;
+}
+.cw-vault-svg {
+  width: 100%;
+  height: 460px;
+  display: block;
+}
+.cw-graph-edge {
+  stroke: var(--hairline-strong);
+  stroke-width: 1.5;
+}
+.cw-graph-node {
+  cursor: pointer;
+}
+.cw-graph-circle {
+  fill: var(--surface-raised);
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+.cw-graph-halo {
+  fill: var(--canvas);
+  stroke: var(--hairline-strong);
+  stroke-width: 1;
+}
+.cw-graph-label {
+  fill: var(--text);
+  font-size: var(--text-xs);
+  font-family: var(--font-sans);
+}
+.cw-backlink-card {
+  width: 100%;
+  padding: var(--space-8);
+  border-radius: var(--radius-input);
+  background: var(--surface-inset);
+  border: 1px solid var(--hairline);
+  text-align: left;
+  cursor: pointer;
+}
+.cw-backlink-card:hover {
+  border-color: var(--accent);
+}
+.cw-backlink-title {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-label);
+  color: var(--text);
+}
+.cw-vault-graph-tools {
+  display: flex;
+  gap: var(--space-6);
+  padding: var(--space-8) 0;
+}
+.cw-vault-side select {
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+.cw-vault-side select:hover {
+  border-color: var(--border-bright);
+}
+@media (max-width: 900px) {.cw-vault-shell {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto minmax(320px, 1fr) auto;
+    overflow-y: auto;
+  }
+.cw-vault-side {
+    max-height: 38vh;
+    border-right: none;
+    border-bottom: 1px solid var(--hairline-strong);
+  }
+.cw-vault-center {
+    min-width: 0;
+    min-height: 320px;
+  }
+.cw-vault-inspector {
+    border-left: none;
+    border-top: 1px solid var(--hairline-strong);
+  }
+.cw-vault-svg {
+    height: auto;
+    aspect-ratio: 760 / 460;
+    min-height: 240px;
+    max-height: 420px;
+  }}
+
+/* G5 Company Vault page layout (Desk). Token colours only.
+   The cw-vault-* layout rules still live in ring.css pending G9 cleanup;
+   the graph overrides below use only --accent, --text-muted,
+   --surface-raised, and --hairline-strong per the G5 order. */
+
+.vault-shell.cw-vault-shell {
+  grid-template-columns: 276px minmax(0, 1fr) minmax(260px, 320px);
+}
+
+.cw-vault-side .cw-vault-side-tab,
+.cw-vault-side-tabs button {
+  padding: var(--space-4) var(--space-8);
+  white-space: nowrap;
+}
+
+.vault-scope-select {
+  width: 100%;
+}
+
+.vault-note-body {
+  width: 100%;
+  max-width: 72ch;
+  margin-inline: auto;
+}
+
+.vault-search-form {
+  display: flex;
+  gap: var(--space-8);
+  align-items: center;
+}
+
+.vault-search-form .dk-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* Graph: token colours only (higher specificity than ring.css graph rules). */
+.cw-vault-svg .cw-graph-edge {
+  stroke: var(--hairline-strong);
+}
+
+.cw-vault-svg .cw-graph-edge.active {
+  stroke: var(--accent);
+}
+
+.cw-vault-svg .cw-graph-circle {
+  fill: var(--surface-raised);
+  stroke: var(--accent);
+}
+
+.cw-vault-svg .cw-graph-circle.cw-scope-daily {
+  fill: var(--surface-raised);
+  stroke: var(--text-muted);
+}
+
+.cw-vault-svg .cw-graph-circle.cw-scope-entity {
+  fill: var(--accent);
+  stroke: var(--hairline-strong);
+}
+
+.cw-vault-svg .cw-graph-node.active .cw-graph-circle {
+  fill: var(--accent);
+  stroke: var(--hairline-strong);
+}
+
+.cw-vault-svg .cw-graph-halo {
+  fill: var(--surface-raised);
+  stroke: var(--hairline-strong);
+}
+
+.cw-vault-svg .cw-graph-label {
+  fill: var(--text-muted);
+}

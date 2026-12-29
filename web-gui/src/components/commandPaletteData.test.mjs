@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   APP_DESTINATIONS,
+  KEYBOARD_SHORTCUTS,
   parseCoworkerHandoff,
   filterMentionCoworkers,
   buildQuickActions,
@@ -172,6 +173,77 @@ test('quick actions invoke shared dependency handlers (verified by spy)', () => 
 
   actions.find((a) => a.id === 'action-verify-audit').run();
   assert.equal(spies.onVerifyAudit.calls.length, 1);
+});
+
+test('appearance, display prefs, and keyboard shortcuts entries work when handlers are provided', () => {
+  const onSetTheme = spyFn();
+  const onToggleDeveloperMode = spyFn();
+  const onToggleReasoning = spyFn();
+  const onCycleToolActivity = spyFn();
+  const onSelectView = spyFn();
+
+  const actions = buildQuickActions({
+    routines: [],
+    pausedRoutineIds: [],
+    deps: {
+      onSelectView,
+      onToggleTheme: spyFn(),
+      onSetTheme,
+      currentTheme: 'dark',
+      displayPrefs: {
+        developerMode: true,
+        reasoning: 'on',
+        toolActivity: 'summary',
+      },
+      onToggleDeveloperMode,
+      onToggleReasoning,
+      onCycleToolActivity,
+      onNewThread: spyFn(),
+      onNewRoutine: spyFn(),
+      onOpenSettings: spyFn(),
+      onVerifyAudit: spyFn(),
+      onUndoLast: spyFn(),
+      onRunRoutineNow: spyFn(),
+      onPauseAllRoutines: spyFn(),
+      onResumePausedRoutines: spyFn(),
+      onCopyWindowInfo: spyFn(),
+      onSelectThread: spyFn(),
+      onOpenVaultNote: spyFn(),
+      onOpenLibraryFile: spyFn(),
+    },
+  });
+
+  const dark = actions.find((a) => a.id === 'action-theme-dark');
+  const light = actions.find((a) => a.id === 'action-theme-light');
+  const hc = actions.find((a) => a.id === 'action-theme-high-contrast');
+  assert.equal(dark.hint, 'active');
+  assert.equal(dark.group, 'appearance');
+  dark.run();
+  light.run();
+  hc.run();
+  assert.deepEqual(onSetTheme.calls, [['dark'], ['light'], ['high-contrast']]);
+
+  const dev = actions.find((a) => a.id === 'action-toggle-dev-mode');
+  const reasoning = actions.find((a) => a.id === 'action-toggle-reasoning');
+  const tool = actions.find((a) => a.id === 'action-cycle-tool-activity');
+  assert.equal(dev.group, 'display');
+  assert.equal(dev.hint, 'on');
+  assert.equal(reasoning.hint, 'on');
+  assert.equal(tool.hint, 'summary');
+  dev.run();
+  reasoning.run();
+  tool.run();
+  assert.equal(onToggleDeveloperMode.calls.length, 1);
+  assert.equal(onToggleReasoning.calls.length, 1);
+  assert.equal(onCycleToolActivity.calls.length, 1);
+
+  const shortcuts = actions.filter((a) => a.kind === 'shortcut');
+  assert.equal(shortcuts.length, KEYBOARD_SHORTCUTS.length);
+  for (const key of ['Alt+1', 'Alt+2', 'Alt+3', 'Alt+4', 'Alt+5', 'Alt+6', 'Alt+7', 'Ctrl+,', 'Ctrl+K']) {
+    assert.ok(shortcuts.some((s) => s.shortcut === key), `missing shortcut ${key}`);
+  }
+  shortcuts.find((s) => s.shortcut === 'Alt+7').run();
+  assert.deepEqual(onSelectView.calls[0], ['audit']);
 });
 
 test('pauseAllEnabledRoutines pauses only enabled routines and resumes only those (partial failures reported)', async () => {

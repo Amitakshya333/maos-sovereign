@@ -1,0 +1,692 @@
+/* MAOS Desk Shell (docs/gui/PLAN.md section 3).
+ * Overrides legacy shell rules from layout.css without editing shared files.
+ * Rule 4: tokens only — no hex, no rgb/rgba, no numeric font-size, border-radius, or box-shadow.
+ * No gradients and no backdrop-filter in the main window shell.
+ */
+
+/* ==========================================================================
+   App Shell Frame
+   ========================================================================== */
+
+.app-root.cw-app-root {
+  background: var(--canvas);
+  color: var(--text);
+  overflow: hidden;
+}
+
+.app-root.cw-app-root .app-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--canvas);
+  border-radius: 0;
+  box-shadow: none;
+  overflow: hidden;
+}
+
+.app-root.cw-app-root .app-body {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--canvas);
+}
+
+.app-root.cw-app-root .app-center {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--canvas);
+}
+
+.app-root.cw-app-root .app-workspace {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  background: var(--canvas);
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* ==========================================================================
+   Brand Mark (tokens only)
+   ========================================================================== */
+
+.brand-mark {
+  display: block;
+  flex-shrink: 0;
+}
+
+.brand-mark-frame {
+  stroke: var(--hairline-strong);
+}
+
+.brand-mark-outer {
+  stroke: var(--accent);
+}
+
+.brand-mark-core {
+  fill: var(--accent);
+}
+
+/* ==========================================================================
+   Slim 36px Title Bar (Header.tsx)
+   ========================================================================== */
+
+.app-root.cw-app-root .app-header.cw-topbar {
+  height: var(--topbar-h);
+  min-height: var(--topbar-h);
+  max-height: var(--topbar-h);
+  padding: 0 0 0 var(--space-12);
+  background: var(--frame);
+  border-top: none;
+  border-left: none;
+  border-right: none;
+  border-bottom: 1px solid var(--hairline);
+  border-radius: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 360px) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-12);
+  flex-shrink: 0;
+  z-index: 150;
+}
+
+.app-root.cw-app-root .app-header.cw-topbar.is-notch-cleared {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: var(--space-8);
+  padding-left: var(--space-8);
+}
+
+.dk-shell-brand {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  min-width: 0;
+  justify-self: start;
+}
+
+.dk-shell-crumb {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: var(--lh-sm);
+  font-weight: var(--weight-label);
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dk-shell-crumb strong {
+  color: var(--text);
+  font-weight: var(--weight-label);
+}
+
+.app-root.cw-app-root .cw-topbar-center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-8);
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+}
+
+.app-root.cw-app-root .cw-topbar.is-notch-cleared .cw-topbar-center {
+  width: auto;
+  justify-content: flex-end;
+}
+
+.app-root.cw-app-root .quick-switcher-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  height: var(--h-xs);
+  width: 100%;
+  max-width: 360px;
+  padding: 0 var(--space-8);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-input);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  font-weight: var(--weight-body);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: none;
+}
+
+.app-root.cw-app-root .quick-switcher-chip:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-bright);
+  color: var(--text-2);
+}
+
+.app-root.cw-app-root .quick-switcher-chip.is-compact {
+  width: var(--h-xs);
+  min-width: var(--h-xs);
+  max-width: var(--h-xs);
+  height: var(--h-xs);
+  padding: 0;
+  justify-content: center;
+}
+
+.dk-search-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dk-search-placeholder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.app-root.cw-app-root .header-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  justify-self: end;
+  gap: 0;
+  min-width: 0;
+  height: 100%;
+}
+
+/* ==========================================================================
+   Window Controls (WindowControls.tsx)
+   ========================================================================== */
+
+.app-root.cw-app-root .window-controls {
+  display: inline-flex;
+  align-items: center;
+  height: var(--topbar-h);
+  flex-shrink: 0;
+}
+
+.app-root.cw-app-root .window-control-btn {
+  height: var(--topbar-h);
+  min-width: var(--h-xl);
+  padding: 0 var(--space-8);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: none;
+}
+
+.app-root.cw-app-root .window-control-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.app-root.cw-app-root .window-control-close:hover {
+  background: var(--pill-red-bg);
+  color: var(--pill-red-ink);
+}
+
+/* ==========================================================================
+   48px Icon Rail (IconRail.tsx)
+   ========================================================================== */
+
+.app-root.cw-app-root .cw-icon-rail {
+  width: var(--rail-w);
+  min-width: var(--rail-w);
+  max-width: var(--rail-w);
+  background: var(--frame);
+  border-right: 1px solid var(--hairline);
+  border-radius: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-8) 0;
+  flex-shrink: 0;
+  position: relative;
+  z-index: 120;
+}
+
+.app-root.cw-app-root .cw-rail-top,
+.app-root.cw-app-root .cw-rail-bottom {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-4);
+  width: 100%;
+}
+
+.app-root.cw-app-root .cw-rail-btn {
+  position: relative;
+  width: var(--h-md);
+  height: var(--h-md);
+  border: none;
+  border-radius: var(--radius-btn);
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: none;
+}
+
+.app-root.cw-app-root .cw-rail-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text-2);
+}
+
+.app-root.cw-app-root .cw-rail-btn.active {
+  background: var(--surface-active);
+  color: var(--text);
+}
+
+.app-root.cw-app-root .cw-rail-btn.active::before {
+  content: '';
+  position: absolute;
+  left: calc(var(--space-8) * -1);
+  top: var(--space-6);
+  bottom: var(--space-6);
+  width: 2px;
+  background: var(--accent);
+}
+
+.app-root.cw-app-root .cw-rail-logo {
+  margin-top: var(--space-2);
+}
+
+.app-root.cw-app-root .cw-rail-badge {
+  position: absolute;
+  top: var(--space-2);
+  right: var(--space-2);
+  min-width: var(--space-16);
+  height: var(--space-16);
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-pill);
+  background: var(--pill-amber-bg);
+  border: 1px solid var(--warning);
+  color: var(--pill-amber-ink);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  font-weight: var(--weight-label);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* ==========================================================================
+   Slim Place Tab Bar (App.tsx)
+   ========================================================================== */
+
+.dk-place-tabs {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  padding: 0 var(--space-24);
+  background: var(--canvas);
+  border-bottom: 1px solid var(--hairline);
+  min-width: 0;
+  overflow-x: auto;
+}
+
+/* ==========================================================================
+   Always-Visible 24px Status Line (StatusBar.tsx)
+   ========================================================================== */
+
+.app-root.cw-app-root .app-status-bar {
+  height: var(--statusbar-h);
+  min-height: var(--statusbar-h);
+  max-height: var(--statusbar-h);
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12);
+  padding: 0 var(--space-12);
+  background: var(--frame);
+  border-top: 1px solid var(--hairline);
+  border-radius: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: visible;
+  position: relative;
+  z-index: 160;
+}
+
+.dk-status-left,
+.dk-status-right {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  min-width: 0;
+}
+
+.dk-status-left {
+  flex: 1 1 auto;
+}
+
+.dk-status-right {
+  flex: 0 0 auto;
+}
+
+.dk-status-sep {
+  width: 1px;
+  height: var(--space-12);
+  background: var(--hairline-strong);
+  flex-shrink: 0;
+}
+
+.dk-status-item {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.dk-status-item strong {
+  color: var(--text-muted);
+  font-weight: var(--weight-label);
+}
+
+.dk-status-item-val {
+  color: var(--text-2);
+}
+
+.dk-status-truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 240px;
+  flex-shrink: 1;
+}
+
+.dk-status-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  height: var(--statusbar-h);
+  padding: 0 var(--space-6);
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: none;
+}
+
+.dk-status-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.dk-status-btn--warn {
+  color: var(--pill-amber-ink);
+}
+
+.dk-status-btn--bad {
+  color: var(--pill-red-ink);
+}
+
+.dk-status-btn--active {
+  background: var(--surface-active);
+  color: var(--text);
+}
+
+.dk-status-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  white-space: nowrap;
+}
+
+/* Sovereignty popover opens UPWARD from status line */
+.dk-sov-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.app-root.cw-app-root .sovereignty-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+  height: var(--statusbar-h);
+  padding: 0 var(--space-6);
+  margin-left: calc(var(--space-6) * -1);
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: none;
+}
+
+.app-root.cw-app-root .sovereignty-badge:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.app-root.cw-app-root .sovereignty-badge--violation {
+  color: var(--pill-red-ink);
+}
+
+.app-root.cw-app-root .vram-chip {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  white-space: nowrap;
+}
+
+.dk-sov-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + var(--space-6));
+  top: auto;
+  right: auto;
+  width: 280px;
+  padding: var(--space-8);
+  background: var(--surface-raised);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-group);
+  box-shadow: var(--shadow-float);
+  z-index: 300;
+}
+
+.dk-sov-title {
+  padding: var(--space-4) var(--space-8) var(--space-8);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  font-weight: var(--weight-label);
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--hairline);
+  margin-bottom: var(--space-4);
+}
+
+.dk-sov-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.dk-sov-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  width: 100%;
+  min-height: var(--h-sm);
+  padding: 0 var(--space-8);
+  border: none;
+  border-radius: var(--radius-input);
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  line-height: var(--lh-xs);
+  text-align: left;
+  cursor: pointer;
+  transition: none;
+}
+
+.dk-sov-row:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.dk-sov-name {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.dk-sov-val {
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.dk-status-dot {
+  width: var(--space-6);
+  height: var(--space-6);
+  border-radius: var(--radius-pill);
+  flex-shrink: 0;
+}
+
+.dk-status-dot--green {
+  background: var(--success);
+}
+
+.dk-status-dot--amber {
+  background: var(--warning);
+}
+
+.dk-status-dot--red {
+  background: var(--danger);
+}
+
+.dk-status-dot--muted {
+  background: var(--text-muted);
+}
+
+/* ==========================================================================
+   Centered Sign-In Card (authNeeded in App.tsx)
+   ========================================================================== */
+
+.dk-auth-shell {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-24);
+  background: var(--canvas);
+}
+
+.dk-auth-card {
+  width: 100%;
+  max-width: 420px;
+}
+
+.dk-auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+}
+
+.dk-auth-header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.dk-auth-title {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: var(--text-xl);
+  line-height: var(--lh-xl);
+  font-weight: var(--weight-title);
+  color: var(--text);
+}
+
+.dk-auth-copy {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  line-height: var(--lh-sm);
+  color: var(--text-muted);
+}
+
+.dk-auth-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.dk-auth-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.dk-auth-controls > button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+/* Responsive trimming for narrow desktop widths (1024px) */
+@media (max-width: 1120px) {
+  .dk-status-dev-extra {
+    display: none;
+  }
+}

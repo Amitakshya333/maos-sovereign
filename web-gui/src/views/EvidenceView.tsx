@@ -1,12 +1,25 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { downloadArtifact, searchKb } from '../api/client';
 import { useSession } from '../api/sessionStore';
+import { EvidenceIcon, RefreshIcon } from '../components/icons';
 import {
-  AlertCircleIcon,
-  CheckCircleIcon,
-  EvidenceIcon,
-  RefreshIcon,
-} from '../components/icons';
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  ErrorState,
+  Input,
+  PageFrame,
+  Switch,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+  Tabs,
+} from '../components/kit';
+import './system.css';
 import type { KbHit } from '../types';
 
 export const EvidenceView: React.FC = () => {
@@ -51,132 +64,101 @@ export const EvidenceView: React.FC = () => {
   const reviewHits = hits.filter((h) => h.requires_review);
 
   return (
-    <div className="view-container" role="tabpanel" aria-label="Evidence Workbench View" data-testid="evidence-view">
-      <div className="view-header">
-        <div>
-          <h1 className="view-title">Evidence Workbench</h1>
-          <p className="view-desc">
-            Inspect indexed source evidence, OCR and VLM human-review flags, and SHA-256 verified output deliverables.
-          </p>
-        </div>
-        <button
+    <PageFrame
+      title="Evidence Workbench"
+      subtitle="Inspect indexed source evidence, OCR and VLM human-review flags, and SHA-256 verified output deliverables."
+      testId="evidence-view"
+      actions={
+        <Button
           type="button"
-          className="btn-secondary"
+          variant="secondary"
+          size="sm"
+          icon={<RefreshIcon size={14} />}
           onClick={() => {
             void refreshTelemetry();
             void runSearch(query);
           }}
         >
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <RefreshIcon size={14} />
-            Refresh Evidence
-          </span>
-        </button>
-      </div>
-
-      <div className="kpi-strip surface-card">
-        <div className="kpi-cell">
-          <span className="metric-label">Indexed Evidence Docs</span>
-          <span className="metric-value tabular">{kbStatus ? kbStatus.doc_count : '--'}</span>
-          <span className="metric-sub">Mode: {kbStatus?.kb_mode ?? '--'}</span>
+          Refresh Evidence
+        </Button>
+      }
+    >
+      <div className="sys-kpi-strip" aria-label="Evidence summary">
+        <div className="sys-kpi">
+          <span className="sys-kpi-label">Indexed Evidence Docs</span>
+          <span className="sys-kpi-value">{kbStatus ? kbStatus.doc_count : '--'}</span>
+          <span className="sys-kpi-sub">Mode: {kbStatus?.kb_mode ?? '--'}</span>
         </div>
-        <div className="kpi-cell">
-          <span className="metric-label">Requires Operator Review</span>
+        <div className="sys-kpi">
+          <span className="sys-kpi-label">Requires Operator Review</span>
           <span
-            className="metric-value tabular"
+            className="sys-kpi-value"
             style={{
               color:
                 kbStatus && kbStatus.requires_review_count > 0
-                  ? 'var(--status-amber)'
-                  : 'var(--status-green)',
+                  ? 'var(--warning)'
+                  : 'var(--success)',
             }}
           >
             {kbStatus ? kbStatus.requires_review_count : '--'}
           </span>
-          <span className="metric-sub">Scans flagged for visual inspection</span>
+          <span className="sys-kpi-sub">Scans flagged for visual inspection</span>
         </div>
-        <div className="kpi-cell">
-          <span className="metric-label">Query Matches</span>
-          <span className="metric-value tabular">{hits.length}</span>
-          <span className="metric-sub">
-            {reviewHits.length} require human review in set
-          </span>
+        <div className="sys-kpi">
+          <span className="sys-kpi-label">Query Matches</span>
+          <span className="sys-kpi-value">{hits.length}</span>
+          <span className="sys-kpi-sub">{reviewHits.length} require human review in set</span>
         </div>
-        <div className="kpi-cell">
-          <span className="metric-label">Registered Deliverables</span>
-          <span className="metric-value tabular">{artifacts.length}</span>
-          <span className="metric-sub">SHA-256 tracked artifacts</span>
+        <div className="sys-kpi">
+          <span className="sys-kpi-label">Registered Deliverables</span>
+          <span className="sys-kpi-value">{artifacts.length}</span>
+          <span className="sys-kpi-sub">SHA-256 tracked artifacts</span>
         </div>
       </div>
 
-      <div className="segmented-tabs" role="tablist" aria-label="Evidence sections">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'search'}
-          className={`seg-tab-btn ${tab === 'search' ? 'active' : ''}`}
-          onClick={() => setTab('search')}
-        >
-          Evidence Index ({visibleHits.length})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'review'}
-          className={`seg-tab-btn ${tab === 'review' ? 'active' : ''}`}
-          onClick={() => setTab('review')}
-        >
-          Review Triage ({kbStatus?.requires_review_count ?? 0})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'artifacts'}
-          className={`seg-tab-btn ${tab === 'artifacts' ? 'active' : ''}`}
-          onClick={() => setTab('artifacts')}
-        >
-          Deliverables Cross-Check ({artifacts.length})
-        </button>
-      </div>
+      <Tabs
+        ariaLabel="Evidence sections"
+        value={tab}
+        onChange={setTab}
+        items={[
+          { id: 'search', label: `Evidence Index (${visibleHits.length})` },
+          { id: 'review', label: `Review Triage (${kbStatus?.requires_review_count ?? 0})` },
+          { id: 'artifacts', label: `Deliverables Cross-Check (${artifacts.length})` },
+        ]}
+      />
 
       {tab !== 'artifacts' && (
-        <section className="mc-card surface-card">
+        <Card>
           <form
-            className="form-row-responsive"
+            className="form-row-responsive evidence-search-row"
+            style={{ flexWrap: 'nowrap', gap: 'var(--space-8)', alignItems: 'center' }}
             onSubmit={(e) => {
               e.preventDefault();
               void runSearch(query);
             }}
           >
-            <input
+            <Input
               type="text"
-              className="input"
               placeholder="Filter evidence chunks by keyword, tag, or filename…"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
+              aria-label="Filter evidence chunks"
             />
             {tab === 'search' && (
-              <label className="row text-muted" style={{ fontSize: 12, whiteSpace: 'nowrap', cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={reviewOnly}
-                  onChange={(e) => setReviewOnly(e.target.checked)}
-                />
-                Flagged only
-              </label>
+              <Switch
+                checked={reviewOnly}
+                onChange={setReviewOnly}
+                label="Flagged only"
+              />
             )}
-            <button type="submit" className="btn-primary" disabled={searching || !query.trim()}>
+            <Button type="submit" variant="primary" size="sm" disabled={searching || !query.trim()}>
               {searching ? 'Searching…' : 'Query Evidence'}
-            </button>
+            </Button>
           </form>
 
           {searchError && (
-            <div className="state-box surface-inset" style={{ marginTop: 12, borderColor: 'var(--status-red)' }}>
-              <AlertCircleIcon size={20} className="state-icon" />
-              <div className="state-title" style={{ color: 'var(--status-red)' }}>
-                Evidence Query Error
-              </div>
-              <p className="state-message">{searchError}</p>
+            <div style={{ marginTop: 12 }}>
+              <ErrorState title="Evidence Query Error" message={searchError} />
             </div>
           )}
 
@@ -184,18 +166,20 @@ export const EvidenceView: React.FC = () => {
             const list = tab === 'review' ? reviewHits : visibleHits;
             if (list.length === 0) {
               return (
-                <div className="state-box surface-inset" style={{ marginTop: 12 }}>
-                  <EvidenceIcon size={24} className="state-icon" />
-                  <div className="state-title">
-                    {tab === 'review'
-                      ? 'No Review-Flagged Chunks in Current Query'
-                      : 'No Indexed Evidence Matched'}
-                  </div>
-                  <p className="state-message">
-                    {tab === 'review'
-                      ? 'Try searching for a document filename (for example: scan, invoice, receipt, form) or ingest documents via Knowledge Search.'
-                      : 'Enter a query above or ingest local documents in Knowledge Search.'}
-                  </p>
+                <div style={{ marginTop: 12 }}>
+                  <EmptyState
+                    icon={<EvidenceIcon size={24} />}
+                    title={
+                      tab === 'review'
+                        ? 'No Review-Flagged Chunks in Current Query'
+                        : 'No Indexed Evidence Matched'
+                    }
+                    description={
+                      tab === 'review'
+                        ? 'Try searching for a document filename (for example: scan, invoice, receipt, form) or ingest documents via Knowledge Search.'
+                        : 'Enter a query above or ingest local documents in Knowledge Search.'
+                    }
+                  />
                 </div>
               );
             }
@@ -215,12 +199,12 @@ export const EvidenceView: React.FC = () => {
                           {h.page !== null ? ` · p.${h.page}` : ''}
                         </span>
                         {h.requires_review ? (
-                          <span className="status-tag status-pending">NEEDS REVIEW</span>
+                          <Badge tone="warn">NEEDS REVIEW</Badge>
                         ) : (
-                          <span className="status-tag status-done">VERIFIED TEXT</span>
+                          <Badge tone="ok">VERIFIED TEXT</Badge>
                         )}
                       </div>
-                      <div className="bot-desc" style={{ color: 'var(--text)' }}>
+                      <div className="sys-desc" style={{ color: 'var(--text)' }}>
                         {h.text.slice(0, 180)}
                         {h.text.length > 180 ? '…' : ''}
                       </div>
@@ -228,86 +212,94 @@ export const EvidenceView: React.FC = () => {
                   ))}
                 </div>
 
-                <div className="mc-card surface-inset">
-                  {selectedHit ? (
-                    <>
-                      <div className="mc-card-header">
-                        <h3 className="mc-card-title font-mono" style={{ fontSize: 12 }}>
-                          {selectedHit.source_path}
-                        </h3>
+                <Card
+                  padded={false}
+                  header={
+                    selectedHit ? (
+                      <>
+                        <span className="sys-card-title font-mono">{selectedHit.source_path}</span>
                         {selectedHit.requires_review ? (
-                          <span className="status-tag status-pending">NEEDS OPERATOR REVIEW</span>
+                          <Badge tone="warn">NEEDS OPERATOR REVIEW</Badge>
                         ) : (
-                          <span className="status-tag status-done" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                            <CheckCircleIcon size={11} /> INDEXED
-                          </span>
+                          <Badge tone="ok" dot>INDEXED</Badge>
                         )}
-                      </div>
-                      <div className="bot-desc tabular" style={{ marginBottom: 8 }}>
-                        doc: <span className="font-mono">{selectedHit.doc_id}</span> · chunk:{' '}
-                        <span className="font-mono">{selectedHit.chunk_id}</span> · score:{' '}
-                        {selectedHit.score.toFixed(5)}
-                        {selectedHit.page !== null ? ` · page: ${selectedHit.page}` : ''}
-                      </div>
-                      <div className="metric-label" style={{ marginBottom: 4 }}>
-                        Extracted Chunk (Data Only)
-                      </div>
-                      <pre className="code-block">{selectedHit.text}</pre>
-                    </>
-                  ) : (
-                    <div className="text-muted">Select an evidence item to inspect details.</div>
-                  )}
-                </div>
+                      </>
+                    ) : undefined
+                  }
+                >
+                  <div style={{ padding: 'var(--space-16)' }}>
+                    {selectedHit ? (
+                      <>
+                        <div className="sys-desc" style={{ marginBottom: 8 }}>
+                          doc: <span className="font-mono">{selectedHit.doc_id}</span> · chunk:{' '}
+                          <span className="font-mono">{selectedHit.chunk_id}</span> · score:{' '}
+                          {selectedHit.score.toFixed(5)}
+                          {selectedHit.page !== null ? ` · page: ${selectedHit.page}` : ''}
+                        </div>
+                        <div className="metric-label" style={{ marginBottom: 4 }}>
+                          Extracted Chunk (Data Only)
+                        </div>
+                        <pre className="code-block">{selectedHit.text}</pre>
+                      </>
+                    ) : (
+                      <p className="sys-note">Select an evidence item to inspect details.</p>
+                    )}
+                  </div>
+                </Card>
               </div>
             );
           })()}
-        </section>
+        </Card>
       )}
 
       {tab === 'artifacts' && (
-        <section className="mc-card surface-card">
-          {downloadError && (
-            <div className="inline-card approval" style={{ marginBottom: 10 }}>
-              {downloadError}
-            </div>
-          )}
-          {artifacts.length === 0 ? (
-            <div className="state-box surface-inset">
-              <EvidenceIcon size={24} className="state-icon" />
-              <div className="state-title">No Generated Artifacts Yet</div>
-              <p className="state-message">
-                Ask Team Chat to produce a <code className="inline-code">.docx</code>,{' '}
-                <code className="inline-code">.pptx</code>,{' '}
-                <code className="inline-code">.xlsx</code>, or workspace deliverable to cross-check grounded outputs here.
-              </p>
-            </div>
-          ) : (
-            <div className="table-responsive">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>Kind</th>
-                    <th>Path</th>
-                    <th>SHA-256</th>
-                    <th>Action</th>
-                  </tr>
-                </thead>
-                <tbody>
+        <Card padded={false} header={<span className="sys-card-title">Deliverables Cross-Check</span>}>
+          <div style={{ padding: 'var(--space-16)' }}>
+            {downloadError && (
+              <div className="sys-alert sys-alert--error" role="alert">
+                {downloadError}
+              </div>
+            )}
+            {artifacts.length === 0 ? (
+              <EmptyState
+                icon={<EvidenceIcon size={24} />}
+                title="No Generated Artifacts Yet"
+                description={
+                  <>
+                    Ask Team Chat to produce a <code className="inline-code">.docx</code>,{' '}
+                    <code className="inline-code">.pptx</code>,{' '}
+                    <code className="inline-code">.xlsx</code>, or workspace deliverable to cross-check
+                    grounded outputs here.
+                  </>
+                }
+              />
+            ) : (
+              <Table>
+                <TableHead>
+                  <TableRow>
+                    <TableHeaderCell>ID</TableHeaderCell>
+                    <TableHeaderCell>Kind</TableHeaderCell>
+                    <TableHeaderCell>Path</TableHeaderCell>
+                    <TableHeaderCell>SHA-256</TableHeaderCell>
+                    <TableHeaderCell>Action</TableHeaderCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
                   {artifacts.map((art) => {
-                    const fname = art.path.split(/[\\/]/).pop() || `${art.id}.${art.kind}`;
+                    const fname = art.path.split(/[\/]/).pop() || `${art.id}.${art.kind}`;
                     return (
-                      <tr key={art.id}>
-                        <td className="font-mono">{art.id}</td>
-                        <td>
-                          <span className="badge">{art.kind}</span>
-                        </td>
-                        <td className="font-mono">{art.path}</td>
-                        <td className="font-mono text-muted">{art.sha256}</td>
-                        <td>
-                          <button
+                      <TableRow key={art.id}>
+                        <TableCell mono>{art.id}</TableCell>
+                        <TableCell>
+                          <Badge tone="muted">{art.kind}</Badge>
+                        </TableCell>
+                        <TableCell mono>{art.path}</TableCell>
+                        <TableCell mono>{art.sha256}</TableCell>
+                        <TableCell>
+                          <Button
                             type="button"
-                            className="btn-secondary"
+                            variant="secondary"
+                            size="sm"
                             onClick={() => {
                               setDownloadError(null);
                               downloadArtifact(art.id, fname).catch((e) => {
@@ -318,17 +310,17 @@ export const EvidenceView: React.FC = () => {
                             }}
                           >
                             Download
-                          </button>
-                        </td>
-                      </tr>
+                          </Button>
+                        </TableCell>
+                      </TableRow>
                     );
                   })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
+                </TableBody>
+              </Table>
+            )}
+          </div>
+        </Card>
       )}
-    </div>
+    </PageFrame>
   );
 };

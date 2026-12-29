@@ -6,6 +6,20 @@ import { CoworkerAvatar } from './CoworkerAvatar';
 import { buildCoworkerRoster, formatRelativeTime } from './coworkerHelpers';
 import { fetchArtifactTextPreview, getDiscoveryStatus, getRingConfig, getThreadFiles, listLibraryFiles, listThreads } from './ringClient';
 import type { DomainModel, RingAgentInfo } from './ringTypes';
+import {
+  Button,
+  EmptyState,
+  Input,
+  PageFrame,
+  Segmented,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeaderCell,
+  TableRow,
+} from '../components/kit';
+import './library.css';
 
 interface LibraryFileRow {
   id: string;
@@ -171,7 +185,43 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onGoCoworkers }) => {
   };
 
   return (
-    <div className="cw-split-page" data-testid="library-view">
+    <PageFrame
+      wide
+      title="Library"
+      subtitle="Files you attached and deliverables created by your coworkers."
+      testId="library-view"
+      actions={
+        <div className="lib-actions">
+          <Input
+            type="search"
+            placeholder="Filter files…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            aria-label="Filter library files"
+          />
+          <Segmented
+            ariaLabel="Library sort"
+            testId="library-sort"
+            value={sortMode}
+            onChange={(v) => setSortMode(v as 'newest' | 'name')}
+            options={[
+              { value: 'newest', label: 'Newest' },
+              { value: 'name', label: 'Name' },
+            ]}
+          />
+          <Segmented
+            ariaLabel="Library layout"
+            value={layout}
+            onChange={(v) => setLayout(v as 'grid' | 'list')}
+            options={[
+              { value: 'list', label: 'List' },
+              { value: 'grid', label: 'Grid' },
+            ]}
+          />
+        </div>
+      }
+    >
+      <div className="lib-split">
       <aside className="cw-split-nav" aria-label="Library filters">
         <div className="cw-section-label">LIBRARY</div>
         <button
@@ -219,55 +269,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onGoCoworkers }) => {
 
       <div className="cw-page-scroll cw-split-main">
         <div className="cw-page-inner cw-page-wide">
-          <header className="cw-mem-head">
-            <div>
-              <h1 className="cw-inbox-hero-title">Library</h1>
-              <p className="cw-inbox-hero-sub">
-                Files you attached and deliverables created by your coworkers.
-              </p>
-            </div>
-            <div className="cw-mem-head-actions">
-              <input
-                type="search"
-                placeholder="Filter files…"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                aria-label="Filter library files"
-              />
-              <div className="cw-segmented" role="group" aria-label="Library sort" data-testid="library-sort">
-                <button
-                  type="button"
-                  className={`cw-seg-btn ${sortMode === 'newest' ? 'active' : ''}`}
-                  onClick={() => setSortMode('newest')}
-                >
-                  Newest
-                </button>
-                <button
-                  type="button"
-                  className={`cw-seg-btn ${sortMode === 'name' ? 'active' : ''}`}
-                  onClick={() => setSortMode('name')}
-                >
-                  Name
-                </button>
-              </div>
-              <div className="cw-segmented" role="group" aria-label="Library layout">
-                <button
-                  type="button"
-                  className={`cw-seg-btn ${layout === 'list' ? 'active' : ''}`}
-                  onClick={() => setLayout('list')}
-                >
-                  List
-                </button>
-                <button
-                  type="button"
-                  className={`cw-seg-btn ${layout === 'grid' ? 'active' : ''}`}
-                  onClick={() => setLayout('grid')}
-                >
-                  Grid
-                </button>
-              </div>
-            </div>
-          </header>
 
           {errorMsg && (
             <div role="alert" className="cw-error-banner">
@@ -276,48 +277,95 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onGoCoworkers }) => {
           )}
 
           {!loading && !errorMsg && filtered.length === 0 && (
-            <div className="cw-d7-card" data-testid="library-placeholder">
-              <h2 className="cw-d7-title">No files yet.</h2>
-              <p className="cw-d7-body">
-                Files you attach and files your coworkers make show up here.
-              </p>
-              <button type="button" className="cw-btn" onClick={onGoCoworkers}>
-                Open Coworkers
-              </button>
-            </div>
+            <EmptyState
+              testId="library-placeholder"
+              title="No files yet."
+              description="Files you attach and files your coworkers make show up here."
+              action={
+                <Button variant="secondary" size="sm" onClick={onGoCoworkers}>
+                  Open Coworkers
+                </Button>
+              }
+            />
           )}
 
           {filtered.length > 0 && (
-            <div className={layout === 'grid' ? 'cw-lib-grid' : 'cw-mem-list'} data-testid="library-items">
-              {filtered.map((row) => (
-                <div key={row.id} className={layout === 'grid' ? 'cw-ctx-card cw-lib-card' : 'cw-mem-row'}>
-                  <div className="cw-mem-row-body">
-                    <div className="cw-mem-val">{row.name}</div>
-                    <div className="cw-mem-quote">
-                      {row.kind.toUpperCase()} · {row.role === 'produced' ? 'Created' : 'Attached'}
-                      {row.createdAt ? ` · ${formatRelativeTime(row.createdAt)}` : ''}
+            <div data-testid="library-items">
+              {layout === 'grid' ? (
+                <div className="cw-lib-grid">
+                  {filtered.map((row) => (
+                    <div key={row.id} className="cw-ctx-card cw-lib-card">
+                      <div className="cw-mem-row-body">
+                        <div className="cw-mem-val">{row.name}</div>
+                        <div className="cw-mem-quote">
+                          {row.kind.toUpperCase()} · {row.role === 'produced' ? 'Created' : 'Attached'}
+                          {row.createdAt ? ` · ${formatRelativeTime(row.createdAt)}` : ''}
+                        </div>
+                      </div>
+                      <div className="cw-mem-row-actions">
+                        <Button size="sm" variant="ghost" onClick={() => void openPreview(row)}>
+                          Preview
+                        </Button>
+                        {row.artifactId && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={() =>
+                              void downloadArtifact(row.artifactId!, row.name).catch((err: unknown) =>
+                                setErrorMsg(err instanceof Error ? err.message : 'Download failed.'),
+                              )
+                            }
+                          >
+                            Save copy
+                          </Button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                  <div className="cw-mem-row-actions">
-                    <button type="button" className="cw-mini-btn" onClick={() => void openPreview(row)}>
-                      Preview
-                    </button>
-                    {row.artifactId && (
-                      <button
-                        type="button"
-                        className="cw-mini-btn"
-                        onClick={() =>
-                          void downloadArtifact(row.artifactId!, row.name).catch((err: unknown) =>
-                            setErrorMsg(err instanceof Error ? err.message : 'Download failed.'),
-                          )
-                        }
-                      >
-                        Save copy
-                      </button>
-                    )}
-                  </div>
+                  ))}
                 </div>
-              ))}
+              ) : (
+                <Table>
+                  <TableHead>
+                    <TableRow>
+                      <TableHeaderCell>Name</TableHeaderCell>
+                      <TableHeaderCell>Kind</TableHeaderCell>
+                      <TableHeaderCell>Source</TableHeaderCell>
+                      <TableHeaderCell>Date</TableHeaderCell>
+                      <TableHeaderCell>{''}</TableHeaderCell>
+                    </TableRow>
+                  </TableHead>
+                  <TableBody>
+                    {filtered.map((row) => (
+                      <TableRow key={row.id}>
+                        <TableCell>{row.name}</TableCell>
+                        <TableCell className="font-mono">{row.kind.toUpperCase()}</TableCell>
+                        <TableCell>{row.role === 'produced' ? 'Created' : 'Attached'}</TableCell>
+                        <TableCell className="font-mono">
+                          {row.createdAt ? formatRelativeTime(row.createdAt) : ''}
+                        </TableCell>
+                        <TableCell>
+                          <Button size="sm" variant="ghost" onClick={() => void openPreview(row)}>
+                            Preview
+                          </Button>
+                          {row.artifactId && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              onClick={() =>
+                                void downloadArtifact(row.artifactId!, row.name).catch((err: unknown) =>
+                                  setErrorMsg(err instanceof Error ? err.message : 'Download failed.'),
+                                )
+                              }
+                            >
+                              Save copy
+                            </Button>
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              )}
             </div>
           )}
 
@@ -329,21 +377,21 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onGoCoworkers }) => {
             >
               <div className="cw-inbox-card-top">
                 <div className="cw-ctx-title">{selectedFile.name}</div>
-                <button type="button" className="cw-mini-btn" onClick={() => setSelectedFile(null)}>
+                <Button size="sm" variant="ghost" onClick={() => setSelectedFile(null)}>
                   Close
-                </button>
+                </Button>
               </div>
               {previewError && (
                 <div role="alert" className="cw-error-banner" data-testid="library-preview-error">
                   <span>{previewError}</span>{' '}
-                  <button
-                    type="button"
-                    className="cw-mini-btn"
+                  <Button
+                    size="sm"
+                    variant="secondary"
                     onClick={() => void openPreview(selectedFile)}
-                    data-testid="library-preview-retry"
+                    testId="library-preview-retry"
                   >
                     Retry
-                  </button>
+                  </Button>
                 </div>
               )}
               <pre className="ring-preview-pre">{previewText}</pre>
@@ -351,6 +399,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onGoCoworkers }) => {
           )}
         </div>
       </div>
-    </div>
+      </div>
+    </PageFrame>
   );
 };

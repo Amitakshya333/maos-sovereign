@@ -13,7 +13,6 @@ import { useOptionalSession } from '../api/sessionStore';
 import { ComposerModelControls } from '../components/ComposerModelControls';
 import {
   AtSignIcon,
-  CheckIcon,
   ChevronDownIcon,
   CloseIcon,
   ChevronRightIcon,
@@ -26,6 +25,7 @@ import {
   ThumbsDownIcon,
   ThumbsUpIcon,
 } from '../components/icons';
+import { Button, Card, Kbd, StatusDot, Tabs } from '../components/kit';
 import { MarkdownText } from '../components/MarkdownText';
 import { ApprovalCard, resolveCardLifecycleStatus } from './ApprovalCard';
 import { ContextPanel } from './ContextPanel';
@@ -108,6 +108,7 @@ import type {
 import { useModelSelector } from './useModelSelector';
 import { useRingRun } from './useRingRun';
 import './ring.css';
+import './coworkers.css';
 
 const PINNED_KEY = 'maos:cw:pinned-threads';
 const TITLES_KEY = 'maos:cw:thread-titles';
@@ -295,41 +296,49 @@ function InlineCardView({
         : [{ id: 'dismiss', label: 'OK' }]));
 
   return (
-    <div className="cw-inline-card" role="region" aria-label={card.title} data-card-status={lifecycle}>
-      <div className="cw-inline-card-head">
-        <span className="cw-inline-card-title">{card.title}</span>
-        {inactive && (
-          <span className="cw-pill-muted">
-            {lifecycle === 'denied' ? 'Expired after 24h (denied)' : 'This approval is no longer active'}
-          </span>
-        )}
-      </div>
-      {card.body && <p className="cw-inline-card-body">{card.body}</p>}
-      {actions.length > 0 && (
-        <div className="cw-inline-card-actions">
-          {actions.map((act) => {
-            if (isStrict && /always/i.test(act.id + act.label)) return null;
-            const disabled = inactive && act.id !== 'dismiss';
-            return (
-              <button
-                key={act.id}
-                type="button"
-                disabled={disabled}
-                onClick={() => onAction(card.card_id, act.id)}
-                className={
-                  act.style === 'primary'
-                    ? 'ring-btn ring-btn-primary'
-                    : act.style === 'deny'
-                      ? 'ring-btn ring-btn-deny'
-                      : 'ring-btn'
-                }
-              >
-                {act.label}
-              </button>
-            );
-          })}
+    <div role="region" aria-label={card.title} data-card-status={lifecycle}>
+      <Card
+        className="cw-desk-card cw-inline-card"
+        header={
+          <>
+            <span className="cw-inline-card-title">{card.title}</span>
+            {inactive && (
+              <span className="cw-pill-muted">
+                {lifecycle === 'denied' ? 'Expired after 24h (denied)' : 'This approval is no longer active'}
+              </span>
+            )}
+          </>
+        }
+      >
+        <div className="cw-desk-card-body">
+          {card.body && <p className="cw-inline-card-body">{card.body}</p>}
+          {actions.length > 0 && (
+            <div className="cw-inline-card-actions">
+              {actions.map((act) => {
+                if (isStrict && /always/i.test(act.id + act.label)) return null;
+                const disabled = inactive && act.id !== 'dismiss';
+                return (
+                  <button
+                    key={act.id}
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => onAction(card.card_id, act.id)}
+                    className={
+                      act.style === 'primary'
+                        ? 'ring-btn ring-btn-primary'
+                        : act.style === 'deny'
+                          ? 'ring-btn ring-btn-deny'
+                          : 'ring-btn'
+                    }
+                  >
+                    {act.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
-      )}
+      </Card>
     </div>
   );
 }
@@ -386,8 +395,8 @@ export function RingWorkspaceView() {
   const [coworkerMemIds, setCoworkerMemIds] = useState<Array<string | number>>([]);
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
 
-  // Resizable + collapsible Contacts column (D2)
-  const [contactsWidth, setContactsWidth] = useState<number>(336);
+  // Resizable + collapsible Contacts column (Desk: 280px default)
+  const [contactsWidth, setContactsWidth] = useState<number>(280);
   const [contactsCollapsed, setContactsCollapsed] = useState<boolean>(
     () => typeof window !== 'undefined' && window.innerWidth <= 900,
   );
@@ -2195,7 +2204,7 @@ export function RingWorkspaceView() {
                         initials={row.cw.avatar}
                         color={row.cw.avatarColor}
                         glyph={row.cw.avatarGlyph}
-                        size={44}
+                        size={40}
                         live={row.cw.id === activeCoworker.id}
                         working={row.isWorking}
                         unread={row.hasUnread}
@@ -2377,17 +2386,6 @@ export function RingWorkspaceView() {
           </div>
 
           <div className="cw-thread-header-actions">
-            <ComposerModelControls
-              models={modelSel.models}
-              modelResident={modelSel.modelResident}
-              selectedModelId={modelSel.selectedModelId}
-              loadingModelId={modelSel.loadingModelId}
-              enableThinking={modelSel.enableThinking}
-              onSelectModel={(id) => void modelSel.selectModel(id)}
-              onToggleThinking={() => void modelSel.toggleThinking()}
-              disabled={run.busy}
-              modelError={modelSel.modelError}
-            />
             <button
               type="button"
               onClick={() => setRightOpen((v) => !v)}
@@ -2422,28 +2420,18 @@ export function RingWorkspaceView() {
             </div>
           )}
 
-          {/* D7 New Chat Empty State */}
+          {/* Desk Empty Chat (§3.4): left-aligned, 64px non-button face, ghost Change face, 3 rows */}
           {!hasCurrentTurn && priorTurns.length === 0 && (
             <div className="cw-empty-greeting" data-testid="cw-empty-greeting">
-              <button
-                type="button"
-                className="cw-visi-greeting-btn"
-                aria-label={`Customize ${activeCoworker.name} face`}
-                title="Customize face"
-                onClick={() => {
-                  setInspectorOpen(false);
-                  setRightOpen(true);
-                  setRightTab('settings');
-                }}
-              >
+              <div className="cw-visi-greeting-frame">
                 <MaosVisi
                   mood="idle"
                   framing="face"
                   coworkerId={activeCoworker.id}
                   preferSnapshot={false}
-                  sizeHint={96}
+                  sizeHint={64}
                   label={`${activeCoworker.name} is ready`}
-                  style={{ width: 96, height: 96 }}
+                  style={{ width: 64, height: 64 }}
                   fallback={
                     <CoworkerAvatar
                       coworkerId={activeCoworker.id}
@@ -2451,31 +2439,28 @@ export function RingWorkspaceView() {
                       initials={activeCoworker.avatar}
                       color={activeCoworker.avatarColor}
                       glyph={activeCoworker.avatarGlyph}
-                      size={96}
+                      size={64}
                     />
                   }
                 />
-              </button>
-              <button
-                type="button"
+              </div>
+              <h2 className="cw-greeting-name">{activeCoworker.name} is ready.</h2>
+              <p className="cw-greeting-text">Ask, then watch it work.</p>
+              <Button
+                variant="ghost"
+                size="sm"
                 className="cw-visi-greeting-hint"
                 onClick={() => {
                   setInspectorOpen(false);
                   setRightOpen(true);
                   setRightTab('settings');
                 }}
-                data-testid="cw-customize-face-btn"
+                testId="cw-customize-face-btn"
               >
-                Customize face
-              </button>
-              <h2 className="cw-greeting-name">{activeCoworker.name} is ready.</h2>
-              <p className="cw-greeting-text">Ask, then watch it work.</p>
-              <div className="cw-ghost-activity" aria-hidden="true">
-                <span className="cw-ghost-line short" />
-                <span className="cw-ghost-line" />
-              </div>
+                Change face
+              </Button>
               <div className="cw-suggestion-chips" role="list" aria-label="Suggested prompts">
-                {suggestionChips.map((chip) => (
+                {suggestionChips.slice(0, 3).map((chip) => (
                   <button
                     key={chip}
                     type="button"
@@ -2615,9 +2600,10 @@ export function RingWorkspaceView() {
                     </div>
                   )}
 
-                  {/* 750ms shimmering activity row + 5s elapsed timer */}
+                  {/* 750ms activity row + 5s elapsed timer */}
                   {showActivityRow && (
                     <div className="cw-activity-row" data-testid="cw-activity-row">
+                      <StatusDot tone="info" pulse />
                       <span className="cw-shimmer-label">{activeStepNote}</span>
                       {showElapsedTimer && (
                         <span className="cw-elapsed-timer tabular">
@@ -2824,9 +2810,7 @@ export function RingWorkspaceView() {
                           <ul className="cw-worked-list">
                             {plainSteps.map((s) => (
                               <li key={s.step_id} className="cw-worked-step">
-                                <span className={s.ok ? 'cw-step-ok' : 'cw-step-fail'}>
-                                  {s.ok ? <CheckIcon size={13} /> : <CloseIcon size={13} />}
-                                </span>
+                                <StatusDot tone={s.ok ? 'ok' : 'bad'} />
                                 <span>{s.label}</span>
                                 {!s.ok && (
                                   <button
@@ -3195,41 +3179,6 @@ export function RingWorkspaceView() {
               void sendPrompt(instruction);
             }}
           >
-            <button
-              type="button"
-              className="cw-composer-plus-btn"
-              aria-label="Attach file or path"
-              title="Attach file or path"
-              aria-expanded={attachOpen}
-              onClick={() => {
-                setAttachOpen((v) => !v);
-                setMentionOpen(false);
-              }}
-            >
-              <PlusIcon size={16} />
-            </button>
-
-            <button
-              type="button"
-              className="cw-tool-icon-btn"
-              aria-label="Tag coworker with @"
-              title="Tag coworker with @"
-              aria-expanded={mentionOpen}
-              onClick={() => {
-                setMentionOpen((v) => {
-                  const next = !v;
-                  if (next) {
-                    setMentionQuery('');
-                    setMentionIndex(0);
-                  }
-                  return next;
-                });
-                setAttachOpen(false);
-              }}
-            >
-              <AtSignIcon size={15} />
-            </button>
-
             <textarea
               ref={inputRef}
               rows={1}
@@ -3307,62 +3256,112 @@ export function RingWorkspaceView() {
               className="cw-composer-textarea"
             />
 
-            {active && !instruction.trim() && attachments.length === 0 ? (
-              <button
-                type="submit"
-                className="cw-circle-stop-btn"
-                aria-label="Stop current run"
-                title="Stop"
-                data-testid="composer-stop-btn"
-              >
-                <StopSquareIcon size={13} />
-              </button>
-            ) : (
-              <button
-                type="submit"
-                disabled={!instruction.trim() && attachments.length === 0}
-                className={`cw-circle-send-btn ${
-                  instruction.trim() || attachments.length > 0 ? 'ready' : ''
-                }`}
-                aria-label={active ? 'Add to the current work' : 'Send message'}
-                title={active ? 'Add to the current work' : 'Send'}
-                data-testid="composer-send-btn"
-              >
-                <SendArrowIcon size={16} />
-              </button>
-            )}
+            <div className="cw-composer-footer">
+              <div className="cw-composer-footer-left">
+                <button
+                  type="button"
+                  className="cw-composer-plus-btn"
+                  aria-label="Attach file or path"
+                  title="Attach file or path"
+                  aria-expanded={attachOpen}
+                  onClick={() => {
+                    setAttachOpen((v) => !v);
+                    setMentionOpen(false);
+                  }}
+                >
+                  <PlusIcon size={16} />
+                </button>
+
+                <button
+                  type="button"
+                  className="cw-tool-icon-btn"
+                  aria-label="Tag coworker with @"
+                  title="Tag coworker with @"
+                  aria-expanded={mentionOpen}
+                  onClick={() => {
+                    setMentionOpen((v) => {
+                      const next = !v;
+                      if (next) {
+                        setMentionQuery('');
+                        setMentionIndex(0);
+                      }
+                      return next;
+                    });
+                    setAttachOpen(false);
+                  }}
+                >
+                  <AtSignIcon size={15} />
+                </button>
+              </div>
+
+              <div className="cw-composer-footer-right">
+                <ComposerModelControls
+                  models={modelSel.models}
+                  modelResident={modelSel.modelResident}
+                  selectedModelId={modelSel.selectedModelId}
+                  loadingModelId={modelSel.loadingModelId}
+                  enableThinking={modelSel.enableThinking}
+                  onSelectModel={(id) => void modelSel.selectModel(id)}
+                  onToggleThinking={() => void modelSel.toggleThinking()}
+                  disabled={run.busy}
+                  modelError={modelSel.modelError}
+                />
+
+                {active && !instruction.trim() && attachments.length === 0 ? (
+                  <button
+                    type="submit"
+                    className="cw-circle-stop-btn"
+                    aria-label="Stop current run"
+                    title="Stop"
+                    data-testid="composer-stop-btn"
+                  >
+                    <StopSquareIcon size={13} />
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={!instruction.trim() && attachments.length === 0}
+                    className={`cw-circle-send-btn ${
+                      instruction.trim() || attachments.length > 0 ? 'ready' : ''
+                    }`}
+                    aria-label={active ? 'Add to the current work' : 'Send message'}
+                    title={active ? 'Add to the current work' : 'Send'}
+                    data-testid="composer-send-btn"
+                  >
+                    <SendArrowIcon size={16} />
+                  </button>
+                )}
+              </div>
+            </div>
           </form>
+          <div className="cw-composer-hint" aria-hidden="true">
+            <span><Kbd>enter</Kbd> send</span>
+            <span className="cw-composer-hint-sep">·</span>
+            <span><Kbd>shift enter</Kbd> new line</span>
+            <span className="cw-composer-hint-sep">·</span>
+            <span><Kbd>ctrl n</Kbd> new chat</span>
+          </div>
         </div>
       </section>
 
       {/* D2 Right Panel (380px, tabs: Overview | Files | Threads | Settings | Preview) */}
       {rightOpen && !inspectorOpen && (
         <aside className="cw-right-panel" aria-label="Details panel" data-testid="right-panel">
-          <div className="cw-right-tabs" role="tablist" aria-label="Right panel sections">
-            {(['overview', 'files', 'threads', 'settings'] as const).map((tab) => (
-              <button
-                key={tab}
-                type="button"
-                role="tab"
-                aria-selected={rightTab === tab}
-                className={`cw-right-tab ${rightTab === tab ? 'active' : ''}`}
-                onClick={() => setRightTab(tab)}
-              >
-                {tab.charAt(0).toUpperCase() + tab.slice(1)}
-              </button>
-            ))}
-            {preview && (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={rightTab === 'preview'}
-                className={`cw-right-tab ${rightTab === 'preview' ? 'active' : ''}`}
-                onClick={() => setRightTab('preview')}
-                data-testid="right-tab-preview-btn"
-              >
-                Preview
-              </button>
-            )}
+          <div className="cw-right-tabs-wrap">
+            <Tabs
+              ariaLabel="Right panel sections"
+              value={rightTab}
+              onChange={(tab) => setRightTab(tab)}
+              items={[
+                { id: 'overview', label: 'Overview' },
+                { id: 'files', label: 'Files' },
+                { id: 'threads', label: 'Threads' },
+                { id: 'settings', label: 'Settings' },
+                ...(preview
+                  ? [{ id: 'preview' as const, label: 'Preview', testId: 'right-tab-preview-btn' }]
+                  : []),
+              ]}
+            />
           </div>
 
           <div className="cw-right-body">
@@ -3721,7 +3720,7 @@ export function RingWorkspaceView() {
                         initials={activeCoworker.avatar}
                         color={activeCoworker.avatarColor}
                         glyph={activeCoworker.avatarGlyph}
-                        size={44}
+                        size={40}
                       />
                       <div>
                         <div className="cw-ctx-coworker-name">{activeCoworker.name}</div>
@@ -4032,7 +4031,7 @@ export function RingWorkspaceView() {
                 initials="CW"
                 color="teal"
                 glyph="specialist"
-                size={96}
+                size={64}
               />
               <h3 className="cw-d7-title">Meet your next coworker.</h3>
               <p className="cw-d7-body">

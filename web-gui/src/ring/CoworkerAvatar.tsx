@@ -5,7 +5,7 @@
 import React, { memo, type CSSProperties } from 'react';
 import type { AvatarGlyph } from './ringTypes';
 import { MaosVisi } from '../visi/MaosVisi';
-import { useVisiLook, visiColorToken } from '../visi/visiPrefs';
+import { useVisiLook } from '../visi/visiPrefs';
 import { useVisiSnapshot } from '../visi/visiSnapshots';
 
 export const AVATAR_SWATCHES = [
@@ -38,7 +38,7 @@ export const AVATAR_GLYPHS: readonly AvatarGlyph[] = [
   'monogram',
 ];
 
-export type AvatarSize = 20 | 28 | 44 | 96;
+export type AvatarSize = 20 | 28 | 40 | 64;
 
 export interface CoworkerAvatarProps {
   coworkerId?: string;
@@ -134,6 +134,7 @@ const FACE_IMG_STYLE: CSSProperties = {
   objectFit: 'contain',
   display: 'block',
   pointerEvents: 'none',
+  borderRadius: 'inherit',
 };
 
 export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = memo(({
@@ -142,7 +143,7 @@ export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = memo(({
   initials,
   color,
   glyph = 'monogram',
-  size = 44,
+  size = 40,
   working = false,
   unread = false,
   needsYou = false,
@@ -161,15 +162,15 @@ export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = memo(({
     look.reaction !== 'still' && size >= 28;
 
   const swatch = normalizeSwatch(color);
-  const iconSize = size === 20 ? 11 : size === 28 ? 14 : size === 44 ? 20 : 40;
+  const iconSize = size === 20 ? 11 : size === 28 ? 14 : size === 40 ? 18 : 27;
   const sizeClass =
     size === 20
       ? 'cw-rt-20'
       : size === 28
         ? 'cw-rt-28'
-        : size === 96
-          ? 'cw-rt-96'
-          : 'cw-rt-44';
+        : size === 64
+          ? 'cw-rt-64'
+          : 'cw-rt-40';
 
   const badges = (
     <>
@@ -211,7 +212,6 @@ export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = memo(({
   const onPointerLeave = () => setHovered(false);
 
   if (useLiveFace) {
-    const glowToken = visiColorToken(look.color);
     const wrapStyle: CSSProperties = {
       position: 'relative',
       display: 'inline-flex',
@@ -220,10 +220,9 @@ export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = memo(({
       flexShrink: 0,
       width: size,
       height: size,
-      borderRadius: '999px',
-      background: glowToken
-        ? `radial-gradient(circle, color-mix(in srgb, ${glowToken} 18%, transparent) 0%, transparent 72%)`
-        : 'transparent',
+      borderRadius: '22%',
+      background: 'var(--surface-raised)',
+      border: '1px solid var(--hairline)',
       userSelect: 'none',
     };
     return (
@@ -254,7 +253,6 @@ export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = memo(({
   }
 
   if (snapshotUrl) {
-    const glowToken = visiColorToken(look.color);
     const wrapStyle: CSSProperties = {
       position: 'relative',
       display: 'inline-flex',
@@ -263,10 +261,9 @@ export const CoworkerAvatar: React.FC<CoworkerAvatarProps> = memo(({
       flexShrink: 0,
       width: size,
       height: size,
-      borderRadius: '999px',
-      background: glowToken
-        ? `radial-gradient(circle, color-mix(in srgb, ${glowToken} 18%, transparent) 0%, transparent 72%)`
-        : 'transparent',
+      borderRadius: '22%',
+      background: 'var(--surface-raised)',
+      border: '1px solid var(--hairline)',
       userSelect: 'none',
     };
     return (

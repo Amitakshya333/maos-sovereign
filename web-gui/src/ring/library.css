@@ -1,0 +1,106 @@
+/* G9: sole-owner base rules moved verbatim from ring.css (Desk overrides follow). */
+.cw-page-wide {
+  max-width: 1080px;
+}
+.cw-split-nav {
+  width: 240px;
+  flex-shrink: 0;
+  border-right: 1px solid var(--hairline-strong);
+  background: var(--surface);
+  padding: var(--space-16) var(--space-12);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+.cw-split-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.cw-lib-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: var(--space-12);
+}
+.cw-lib-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+@media (max-width: 900px) {.cw-split-nav {
+    width: 100%;
+    max-width: 100%;
+    max-height: 44vh;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    align-content: flex-start;
+    overflow-x: visible;
+    overflow-y: auto;
+    gap: var(--space-6) var(--space-8);
+    padding: var(--space-12);
+    border-right: none;
+    border-bottom: 1px solid var(--hairline-strong);
+    box-sizing: border-box;
+  }
+.cw-split-main {
+    min-width: 0;
+    min-height: 0;
+    flex: 1 1 auto;
+  }}
+
+/* G5 Library page layout (Desk). Values are tokens only; the shared
+   cw-split- and cw-mem- rules still live in ring.css pending G9 cleanup. */
+
+.lib-split {
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr);
+  gap: var(--space-16);
+  min-height: 0;
+  height: 100%;
+}
+
+.lib-split .cw-page-scroll {
+  padding-top: 0;
+}
+
+.lib-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}
+
+.lib-actions .dk-input {
+  flex: 1 1 200px;
+  min-width: 160px;
+}
+
+.lib-error {
+  padding: var(--space-12);
+  background: var(--surface-inset);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-btn);
+  color: var(--text);
+  font-size: var(--text-sm);
+}
+
+.lib-preview {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.lib-preview-pre {
+  margin: 0;
+  white-space: pre-wrap;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  color: var(--text-2);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lib-split {
+    gap: var(--space-12);
+  }
+}
