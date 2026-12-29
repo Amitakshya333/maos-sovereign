@@ -431,16 +431,18 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
         } else {
             nx + text::len(nm) as i32 + 1
         };
-        if has_ask {
-            c.put(dot_x, floor, "●", tones.warn, Ink::default());
-        } else if busy {
-            c.put(
-                dot_x,
-                floor,
-                kit::spin(s.now, s.still),
-                tones.accent_text,
-                Ink::default(),
-            );
+        if dot_x < c.w - 1 {
+            if has_ask {
+                c.put(dot_x, floor, "●", tones.warn, Ink::default());
+            } else if busy {
+                c.put(
+                    dot_x,
+                    floor,
+                    kit::spin(s.now, s.still),
+                    tones.accent_text,
+                    Ink::default(),
+                );
+            }
         }
         x += mw + gap;
     }
@@ -501,6 +503,11 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
         );
         let hi = greeting(s.home.local_hour);
         let need_str = count_words(s.data.asks.len());
+        let need_col = if s.data.asks.is_empty() {
+            tones.muted
+        } else {
+            tones.warn
+        };
         c.put(
             cx + 2,
             y,
@@ -515,8 +522,11 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
             cx + 3 + text::len(hi) as i32,
             y,
             &text::cut(&need_str, (lw - text::len(hi) as i32 - 4).max(1) as usize),
-            tones.muted,
-            Ink::default(),
+            need_col,
+            Ink {
+                bold: !s.data.asks.is_empty(),
+                ..Ink::default()
+            },
         );
         if two {
             c.put(
@@ -610,6 +620,27 @@ fn draw_desk_row(
     let tones = s.tones;
     if on {
         kit::row_bg(c, x, y, w, 1, tones.raised);
+        let looks = s
+            .data
+            .mate(&row.who)
+            .map(|m| m.looks)
+            .unwrap_or_else(|| face::looks_for(&row.who));
+        let bar = if c.look.ascii { "|" } else { "▌" };
+        c.put(
+            x,
+            y,
+            bar,
+            face::name_color(&looks, &tones),
+            Ink {
+                bg: if c.look.color == crate::tui::shell::theme::ColorMode::NoColor || c.look.ascii
+                {
+                    None
+                } else {
+                    Some(tones.raised)
+                },
+                ..Ink::default()
+            },
+        );
     }
     let (mark, mcol) = match row.kind {
         DeskKind::Ask(_) => ("●", tones.warn),
@@ -717,21 +748,25 @@ fn draw_today_line(
             let hh = hr.floor() as u32;
             let mm = (((hr - hr.floor()) * 60.0) + 0.5).floor() as u32;
             let tstr = format!("{hh:02}:{mm:02}");
-            c.put(
-                p,
-                y + 1,
-                &text::cut(&tstr, avail),
-                tones.muted,
-                Ink::default(),
-            );
+            if y + 1 < c.h - 1 {
+                c.put(
+                    p,
+                    y + 1,
+                    &text::cut(&tstr, avail),
+                    tones.muted,
+                    Ink::default(),
+                );
+            }
             let label = text::cut(title, avail);
-            c.put(
-                p,
-                y + 2,
-                &label,
-                if past { tones.muted } else { tones.text2 },
-                Ink::default(),
-            );
+            if y + 2 < c.h - 1 {
+                c.put(
+                    p,
+                    y + 2,
+                    &label,
+                    if past { tones.muted } else { tones.text2 },
+                    Ink::default(),
+                );
+            }
             c.hit(
                 p,
                 y,

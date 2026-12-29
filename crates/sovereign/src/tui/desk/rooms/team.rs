@@ -988,12 +988,15 @@ fn draw_roster(c: &mut Canvas<msg::Act>, s: &mut DeskState, w: i32) {
     let slim = w < 20;
     c.fill(0, 1, w, h - 2, tones.side);
 
-    let max_vis = ((h - 5) / p).max(1) as usize;
+    let max_vis = ((h - 7) / p).max(1) as usize;
     let sel_idx = s.data.crew.iter().position(|m| m.id == s.who).unwrap_or(0);
     if sel_idx < s.team.roster_scroll {
         s.team.roster_scroll = sel_idx;
     } else if sel_idx >= s.team.roster_scroll + max_vis {
         s.team.roster_scroll = sel_idx + 1 - max_vis;
+    }
+    if !slim {
+        super::pane::title(c, 2, w - 4, "Team");
     }
 
     let crew: Vec<Mate> = s.data.crew.clone();
@@ -1003,15 +1006,35 @@ fn draw_roster(c: &mut Canvas<msg::Act>, s: &mut DeskState, w: i32) {
         .take(max_vis)
         .enumerate()
     {
-        let y = 3 + vis_i as i32 * p;
+        let y = 5 + vis_i as i32 * p;
         if y + 2 >= h - 2 {
             break;
         }
         let on = s.who == mate.id;
         let has_ask = s.data.asks.iter().any(|a| a.who == mate.id);
         let working = s.data.has_live_run_for(&mate.id);
+        let plain = c.look.color == crate::tui::shell::theme::ColorMode::NoColor || c.look.ascii;
+        let row_bg_col = if on && !plain {
+            tones.raised
+        } else {
+            tones.side
+        };
         if on {
-            kit::soft(c, 1, y - 1, w - 2, b + 2, tones.raised);
+            kit::row_bg(c, 0, y, w, b, tones.raised);
+            let bar = if c.look.ascii { "|" } else { "▌" };
+            let bar_col = face::name_color(&mate.looks, &tones);
+            for dy in 0..b {
+                c.put(
+                    0,
+                    y + dy,
+                    bar,
+                    bar_col,
+                    Ink {
+                        bg: if plain { None } else { Some(row_bg_col) },
+                        ..Ink::default()
+                    },
+                );
+            }
         }
         chrome::mascot(
             c,
@@ -1078,7 +1101,7 @@ fn draw_roster(c: &mut Canvas<msg::Act>, s: &mut DeskState, w: i32) {
                 );
             }
         }
-        c.hit(0, y - 1, w, p, msg::Act::Team(Act::Talk(mate.id.clone())));
+        c.hit(0, y, w, p, msg::Act::Team(Act::Talk(mate.id.clone())));
     }
 }
 
@@ -1096,7 +1119,16 @@ fn draw_user_bubble(page: &mut Canvas<msg::Act>, y: i32, w: i32, content: &str) 
         text::len(content) as i32
     };
     let bx = (w - tw - 5).max(0);
-    kit::soft(page, bx, y, tw + 4, line_count as i32 + 2, tones.bubble);
+    let border_col = super::super::tone::mix(tones.bubble, tones.bubble_ink, 0.25);
+    kit::soft_border(
+        page,
+        bx,
+        y,
+        tw + 4,
+        line_count as i32 + 2,
+        tones.bubble,
+        border_col,
+    );
     text::para(
         page,
         bx + 2,
@@ -1678,7 +1710,7 @@ fn draw_aside(c: &mut Canvas<msg::Act>, s: &mut DeskState, x: i32, w: i32) {
             }
         }
         if count == 0 && y < h - 2 {
-            c.put(x + 3, y, "None yet", tones.faint, Ink::default());
+            c.put(x + 3, y, "None yet", tones.muted, Ink::default());
             y += 1;
         }
         y += 1;
@@ -1698,7 +1730,7 @@ fn draw_aside(c: &mut Canvas<msg::Act>, s: &mut DeskState, x: i32, w: i32) {
             count += 1;
         }
         if count == 0 && y < h - 2 {
-            c.put(x + 3, y, "None scheduled", tones.faint, Ink::default());
+            c.put(x + 3, y, "None scheduled", tones.muted, Ink::default());
             y += 1;
         }
         y += 1;
@@ -1801,33 +1833,25 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
     let col_w = area_w.min(100);
     let col_x = lw + 3 + (area_w - col_w) / 2;
 
-    let vsep = if c.look.ascii { "|" } else { "│" };
-    let hrule = if c.look.ascii { "-" } else { "─" };
     let tab_bar = if c.look.ascii { "=" } else { "━" };
     if lw > 0 {
         draw_roster(c, s, lw);
-        for ry in 2..(h - 1) {
-            c.put(lw, ry, vsep, tones.line, Ink::default());
-        }
+        super::pane::rule(c, 0, super::pane::HEAD, lw);
+        super::pane::divider(c, lw);
     }
     if show_docked_aside {
-        for ry in 2..(h - 1) {
-            c.put(w - rw - 1, ry, vsep, tones.line, Ink::default());
-        }
+        super::pane::divider(c, w - rw - 1);
     }
 
     // Subtle hairline beneath thread tabs across the center stage.
     let stage_x = if lw > 0 { lw + 1 } else { 0 };
     let stage_end = if show_docked_aside { w - rw - 1 } else { w };
-    let stage_w = (stage_end - stage_x).max(0) as usize;
+    let stage_w = (stage_end - stage_x).max(0);
     if stage_w > 0 {
-        c.put(
-            stage_x,
-            3,
-            &hrule.repeat(stage_w),
-            tones.line,
-            Ink::default(),
-        );
+        super::pane::rule(c, stage_x, super::pane::HEAD, stage_w);
+    }
+    if show_docked_aside {
+        super::pane::joint(c, w - rw - 1, super::pane::HEAD, "┤");
     }
 
     // Thread tabs (newest 3 threads + `+`).
@@ -2079,6 +2103,7 @@ pub fn draw(c: &mut Canvas<msg::Act>, s: &mut DeskState) {
         draw_aside(c, s, w - rw, rw);
     } else if s.team.narrow_details && w >= 40 {
         let ow = 34.min(w - 4);
+        super::pane::divider(c, w - ow - 1);
         draw_aside(c, s, w - ow, ow);
     }
 

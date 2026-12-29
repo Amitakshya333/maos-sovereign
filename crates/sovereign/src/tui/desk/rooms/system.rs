@@ -782,19 +782,43 @@ fn draw_overview(c: &mut Canvas<msg::Act>, s: &DeskState) {
             c.put(x, y, rname, tones.muted, Ink::default());
             let max_c = grid[ri].iter().copied().max().unwrap_or(1).max(1);
             for (hi, &count) in grid[ri].iter().enumerate() {
-                let v = count as f64 / max_c as f64;
-                let col = if count == 0 {
-                    tones.raised
+                let (glyph, col) = if count == 0 {
+                    (if c.look.ascii { "." } else { "·" }, tones.faint)
                 } else {
-                    mix(tones.raised, tones.accent_text, v)
+                    let v = count as f64 / max_c as f64;
+                    let ch = if c.look.ascii {
+                        "#"
+                    } else if v > 0.66 {
+                        "■"
+                    } else {
+                        "▪"
+                    };
+                    (ch, mix(tones.raised, tones.accent_text, 0.25 + v * 0.75))
                 };
-                c.put(x + 11 + hi as i32 * sz, y, "■", col, Ink::default());
+                c.put(x + 11 + hi as i32 * sz, y, glyph, col, Ink::default());
             }
             y += 1;
         }
 
         if y < h - 3 {
             c.put(x + 11, y, "24 h ago", tones.muted, Ink::default());
+            let lx = x + 11 + 10 * sz;
+            if lx + 8 < x + 9 + 23 * sz {
+                let (dot, mid, full) = if c.look.ascii {
+                    (".", "#", "#")
+                } else {
+                    ("·", "▪", "■")
+                };
+                c.put(lx, y, dot, tones.faint, Ink::default());
+                c.put(
+                    lx + 2,
+                    y,
+                    mid,
+                    mix(tones.raised, tones.accent_text, 0.55),
+                    Ink::default(),
+                );
+                c.put(lx + 4, y, full, tones.accent_text, Ink::default());
+            }
             c.put(x + 9 + 23 * sz, y, "now", tones.muted, Ink::default());
             y += 1;
         }
@@ -1282,6 +1306,8 @@ fn draw_settings(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, ms
         );
         let shown = if let Some(src) = setting_override(s, key_name) {
             format!("set by {src}")
+        } else if on {
+            format!("‹ {val} ›")
         } else {
             val.clone()
         };
@@ -1296,6 +1322,7 @@ fn draw_settings(c: &mut Canvas<msg::Act>, s: &DeskState, tab_items: &[(&str, ms
             &shown,
             col,
             Ink {
+                bold: on,
                 bg: Some(bg),
                 ..Ink::default()
             },

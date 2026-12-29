@@ -12,8 +12,17 @@ fn plain_box_mode<A: Clone>(c: &Canvas<A>) -> bool {
     c.look.color == ColorMode::NoColor || c.look.ascii
 }
 
-/// Rounded hairline surface box filled cleanly with `bg`. Falls back to single-line/ASCII box in NoColor/ASCII.
-pub fn soft<A: Clone>(c: &mut Canvas<A>, x: i32, y: i32, w: i32, h: i32, bg: Rgb) {
+/// Rounded hairline surface box filled cleanly with `bg` using `border_col` for the border.
+/// Falls back to single-line/ASCII box in NoColor/ASCII.
+pub fn soft_border<A: Clone>(
+    c: &mut Canvas<A>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    bg: Rgb,
+    border_col: Rgb,
+) {
     if w <= 0 || h <= 0 {
         return;
     }
@@ -24,7 +33,6 @@ pub fn soft<A: Clone>(c: &mut Canvas<A>, x: i32, y: i32, w: i32, h: i32, bg: Rgb
     } else {
         ("╭", "╮", "╰", "╯", "─", "│")
     };
-    let line_col = c.tones.line;
     // Keep border cells on the surrounding canvas background so rounded corners stay crisp
     // with zero colored halo outside the frame; fill only the interior with `bg`.
     let border_ink = Ink::default();
@@ -32,19 +40,24 @@ pub fn soft<A: Clone>(c: &mut Canvas<A>, x: i32, y: i32, w: i32, h: i32, bg: Rgb
         let inner = (w - 2) as usize;
         let top = format!("{tl}{}{tr}", hz.repeat(inner));
         let bot = format!("{bl}{}{br}", hz.repeat(inner));
-        c.put(x, y, &top, line_col, border_ink);
+        c.put(x, y, &top, border_col, border_ink);
         for row in (y + 1)..(y + h - 1) {
             c.fill(x + 1, row, w - 2, 1, bg);
-            c.put(x, row, vt, line_col, border_ink);
-            c.put(x + w - 1, row, vt, line_col, border_ink);
+            c.put(x, row, vt, border_col, border_ink);
+            c.put(x + w - 1, row, vt, border_col, border_ink);
         }
-        c.put(x, y + h - 1, &bot, line_col, border_ink);
+        c.put(x, y + h - 1, &bot, border_col, border_ink);
     } else {
         let bar = hz.repeat(w as usize);
         for row in y..(y + h) {
-            c.put(x, row, &bar, line_col, border_ink);
+            c.put(x, row, &bar, border_col, border_ink);
         }
     }
+}
+
+/// Rounded hairline surface box filled cleanly with `bg`. Falls back to single-line/ASCII box in NoColor/ASCII.
+pub fn soft<A: Clone>(c: &mut Canvas<A>, x: i32, y: i32, w: i32, h: i32, bg: Rgb) {
+    soft_border(c, x, y, w, h, bg, c.tones.line);
 }
 
 /// Highlight a selected or hovered row. Sets `reverse` under NoColor/ASCII.
@@ -103,7 +116,7 @@ pub fn button<A: Clone>(
     }
 
     let bg = if main { c.tones.bubble } else { c.tones.hover };
-    let w = lw + kw + 5;
+    let w = if kw > 0 { lw + kw + 5 } else { lw + 4 };
     c.fill(x, y, w, 1, bg);
     let label_fg = if main {
         c.tones.bubble_ink
@@ -122,10 +135,22 @@ pub fn button<A: Clone>(
         label_fg,
         Ink {
             bold: true,
+            bg: Some(bg),
             ..Ink::default()
         },
     );
-    c.put(x + 3 + lw, y, key, key_fg, Ink::default());
+    if kw > 0 {
+        c.put(
+            x + 3 + lw,
+            y,
+            key,
+            key_fg,
+            Ink {
+                bg: Some(bg),
+                ..Ink::default()
+            },
+        );
+    }
     c.hit(x, y, w, 1, act);
     x.saturating_add(w).saturating_add(1)
 }
