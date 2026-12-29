@@ -720,7 +720,7 @@ export const InboxView: React.FC<InboxViewProps> = ({ onGoCoworkers }) => {
           <span>
             <Kbd>enter</Kbd> send
           </span>
-          <span>Send a task to any coworker or clear items waiting on you.</span>
+          <span>· Hand off a task or clear items waiting on you.</span>
         </div>
       </div>
 

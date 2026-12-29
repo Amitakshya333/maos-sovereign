@@ -3245,6 +3245,111 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { exported_files: 4, scope: String(body.scope ?? 'operations'), dest_dir: dest });
   }
 
+  // --- Mock Code config route (prevents #/code redirect during GUI screenshots) ---
+  if (req.method === 'GET' && path === '/api/code/config') {
+    return sendJson(res, 200, {
+      enabled: true,
+      repo_root: '/mock/workspace',
+      context_window: 128000,
+    });
+  }
+
+  // --- Mock /api/ring/mail/* routes (matches crates/sovereign/src/ring_api.rs) ---
+  const mockMailAccount = {
+    user_id: 'local:owner',
+    email_address: 'owner@workspace.local',
+    display_name: 'Owner',
+    smtp_username: 'owner',
+    enabled: true,
+    has_password: false,
+  };
+  const mockMailMessages = [
+    {
+      id: 'mail-1',
+      folder: 'inbox',
+      from_address: 'priya.nair@workspace.local',
+      to_addresses: ['owner@workspace.local'],
+      subject: 'Q3 budget variance notes',
+      snippet: 'Thanks for sending the updated variance workbook.',
+      body_text: 'Hi,\n\nThanks for sending the updated variance workbook. Everything matches our review notes.\n\nBest,\nPriya',
+      source: 'local',
+      unread: true,
+      sent_at: '2026-12-28T09:12:00Z',
+      has_attachments: false,
+    },
+    {
+      id: 'mail-2',
+      folder: 'sent',
+      from_address: 'owner@workspace.local',
+      to_addresses: ['priya.nair@workspace.local'],
+      subject: 'Weekly budget & milestone summary',
+      snippet: 'Total spend is 4.2% under baseline across 3 categories.',
+      body_text: 'Hello Priya,\n\nTotal spend is 4.2% under baseline across 3 categories. The workbook is attached for review.\n\nBest,',
+      source: 'local',
+      unread: false,
+      sent_at: '2026-12-28T08:40:00Z',
+      has_attachments: true,
+      attachments: [{ name: 'Q3_Budget_Summary.xlsx', size: 48120, content_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }],
+    },
+  ];
+  if (path.startsWith('/api/ring/mail/')) {
+    if (req.method === 'GET' && path === '/api/ring/mail/messages') {
+      const folder = String(url.searchParams.get('folder') ?? 'inbox').toLowerCase();
+      const q = String(url.searchParams.get('q') ?? '').trim().toLowerCase();
+      const list = mockMailMessages
+        .filter((m) => !folder || m.folder === folder)
+        .filter((m) => !q || `${m.subject} ${m.from_address} ${m.snippet ?? ''}`.toLowerCase().includes(q))
+        .map(({ body_text: _bt, attachments: _at, ...summary }) => summary);
+      return sendJson(res, 200, { reader: 'local', account: mockMailAccount, messages: list });
+    }
+    const msgMatch = path.match(/^\/api\/ring\/mail\/messages\/([^/]+)$/);
+    if (req.method === 'GET' && msgMatch) {
+      const id = decodeURIComponent(msgMatch[1]);
+      const found = mockMailMessages.find((m) => m.id === id) ?? mockMailMessages[0];
+      return sendJson(res, 200, { message: found });
+    }
+    const readMatch = path.match(/^\/api\/ring\/mail\/messages\/([^/]+)\/read$/);
+    if (req.method === 'POST' && readMatch) {
+      return sendJson(res, 200, { ok: true });
+    }
+    if (req.method === 'GET' && path === '/api/ring/mail/accounts') {
+      return sendJson(res, 200, { accounts: [mockMailAccount] });
+    }
+    const acctMatch = path.match(/^\/api\/ring\/mail\/accounts\/([^/]+)$/);
+    if (req.method === 'PUT' && acctMatch) {
+      const body = await readJsonBody(req).catch(() => ({}));
+      return sendJson(res, 200, {
+        account: { ...mockMailAccount, ...body, user_id: decodeURIComponent(acctMatch[1]) },
+      });
+    }
+    if (req.method === 'DELETE' && acctMatch) {
+      return sendJson(res, 200, { ok: true });
+    }
+    if (req.method === 'GET' && path === '/api/ring/mail/peers') {
+      return sendJson(res, 200, { peers: [] });
+    }
+    if (req.method === 'POST' && path === '/api/ring/mail/peers') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      return sendJson(res, 201, {
+        peer: {
+          id: 'peer-1',
+          name: String(body.name ?? 'LAN peer'),
+          host: String(body.host ?? '127.0.0.1'),
+          port: Number(body.port ?? 2525),
+          tls_mode: String(body.tls_mode ?? 'starttls'),
+          enabled: true,
+        },
+      });
+    }
+    const peerMatch = path.match(/^\/api\/ring\/mail\/peers\/([^/]+)$/);
+    if (req.method === 'DELETE' && peerMatch) {
+      return sendJson(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && path === '/api/ring/mail/test') {
+      return sendJson(res, 200, { ok: true, message: 'Mock mail connection ok.' });
+    }
+  }
+
   return sendJson(res, 404, { error: 'unknown_endpoint' });
 });
 
