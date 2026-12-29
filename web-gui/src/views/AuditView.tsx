@@ -359,8 +359,8 @@ export const AuditView: React.FC = () => {
         padded={false}
         header={
           <>
-            <span className="row">
-              <label htmlFor="audit-kind-filter" className="sys-note">
+            <span className="row" style={{ flexWrap: 'nowrap', gap: 'var(--space-8)' }}>
+              <label htmlFor="audit-kind-filter" className="sys-note" style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>
                 Event Kind:
               </label>
               <Select

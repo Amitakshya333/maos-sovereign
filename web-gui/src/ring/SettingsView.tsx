@@ -259,7 +259,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     description: string,
     control: React.ReactNode,
   ) => (
-    <Card padded={false} className="settings-row-card">
+    <Card className="settings-row-card">
       <div className="settings-row">
         <div className="settings-row-copy">
           <div className="settings-row-title">{title}</div>

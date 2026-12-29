@@ -173,11 +173,12 @@ export const ArtifactsView: React.FC = () => {
         padded={false}
         header={
           <>
-            <span className="row" style={{ flex: '1 1 auto' }}>
+            <span className="row" style={{ flex: '1 1 auto', gap: 'var(--space-8)', flexWrap: 'nowrap' }}>
               <Select
                 value={kindFilter}
                 onChange={(e) => setKindFilter(e.target.value)}
                 aria-label="Filter artifact kind"
+                className="sys-kind-select"
               >
                 <option value="all">All Kinds</option>
                 <option value="xlsx">xlsx</option>
@@ -241,7 +242,7 @@ export const ArtifactsView: React.FC = () => {
                       <Badge tone="muted">{art.kind}</Badge>
                     </TableCell>
                     <TableCell mono>{art.path}</TableCell>
-                    <TableCell mono>{art.sha256}</TableCell>
+                    <TableCell mono className="sys-digest-cell" title={art.sha256}>{art.sha256}</TableCell>
                     <TableCell>
                       <Button
                         type="button"

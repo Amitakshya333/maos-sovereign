@@ -63,6 +63,25 @@
   line-height: 1.45;
 }
 
+.sys-kind-select {
+  width: 148px;
+  flex-shrink: 0;
+}
+
+.sys-digest-cell {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.evidence-search-row,
+.dk-switch,
+.dk-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .sys-mono-sm {
   font-family: var(--font-mono);
   font-size: var(--text-xs);

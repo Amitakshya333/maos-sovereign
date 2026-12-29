@@ -1,3 +1,126 @@
+/* G9: sole-owner base rules moved verbatim from ring.css (Desk overrides follow). */
+.cw-inbox-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}
+.cw-mem-budget {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  padding: var(--space-12) var(--space-16);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+}
+.cw-mem-budget-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+.cw-mem-budget-track {
+  height: var(--space-6);
+  border-radius: var(--space-2);
+  background: var(--surface-inset);
+  overflow: hidden;
+}
+.cw-mem-budget-fill {
+  height: 100%;
+  border-radius: var(--space-2);
+  background: var(--accent);
+  transition: width var(--dur-state) var(--ease-standard);
+}
+.cw-mem-add-form, .cw-mem-edit-form {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+}
+.cw-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 250;
+  background: var(--glass);
+  display: flex;
+  justify-content: flex-end;
+}
+.cw-drawer {
+  width: min(440px, 100vw);
+  height: 100%;
+  background: var(--surface);
+  border-left: 1px solid var(--hairline-strong);
+  box-shadow: var(--shadow-float);
+  display: flex;
+  flex-direction: column;
+}
+.cw-drawer-head {
+  padding: var(--space-16) var(--space-24);
+  border-bottom: 1px solid var(--hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12);
+}
+.cw-drawer-title {
+  font-size: var(--text-xl);
+  font-weight: var(--weight-title);
+}
+.cw-drawer-sub {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+.cw-drawer-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: var(--space-16) var(--space-24);
+}
+.cw-more-anchor {
+  position: relative;
+}
+.cw-more-menu {
+  position: absolute;
+  top: calc(100% + var(--space-6));
+  right: 0;
+  z-index: 40;
+  min-width: 210px;
+  padding: var(--space-6);
+  border-radius: var(--radius-card);
+  background: var(--surface-raised);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: var(--shadow-float);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.cw-danger-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  padding: var(--space-8) var(--space-12);
+  border-radius: var(--radius-btn);
+  border: none;
+  background: transparent;
+  color: var(--danger);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-label);
+  text-align: left;
+  cursor: pointer;
+}
+.cw-danger-item:hover:not(:disabled) {
+  background: var(--pill-red-bg);
+}
+.cw-danger-item:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.cw-inline-confirm-danger {
+  border-color: var(--danger);
+  background: var(--pill-red-bg);
+}
+
 /* G5 Memory page layout (Desk). The cw-mem-* rules still live in ring.css
    pending G9 cleanup; this sheet only carries the kit-era layout bits. */
 

@@ -130,7 +130,8 @@ export const EvidenceView: React.FC = () => {
       {tab !== 'artifacts' && (
         <Card>
           <form
-            className="form-row-responsive"
+            className="form-row-responsive evidence-search-row"
+            style={{ flexWrap: 'nowrap', gap: 'var(--space-8)', alignItems: 'center' }}
             onSubmit={(e) => {
               e.preventDefault();
               void runSearch(query);

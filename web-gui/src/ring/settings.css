@@ -1,3 +1,20 @@
+/* G9: sole-owner base rules moved verbatim from ring.css (Desk overrides follow). */
+.cw-settings-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-bottom: var(--space-12);
+}
+@media (max-width: 900px) {.cw-settings-page .cw-settings-nav .cw-settings-nav-group {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-4);
+    margin-bottom: 0;
+    max-width: 100%;
+    flex: 1 1 auto;
+  }}
+
 /* G5 Settings page layout (Desk). Grouped kit Cards with the title and
    description on the left and the control on the right. The cw-settings-*
    rules still live in ring.css/layout.css pending G9 cleanup. */
