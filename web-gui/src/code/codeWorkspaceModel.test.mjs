@@ -463,3 +463,12 @@ test('PTY multi-shell tab limit enforces max 3 shells cleanly', () => {
   assert.equal(canAddPtyTab(full), false);
   assert.equal(nextPtyShellTitle([{ title: 'Shell 1' }, { title: 'Shell 3' }]), 'Shell 2');
 });
+
+test('rankMentionCandidates ranks primary manifests ahead of lockfiles unless lock is queried', () => {
+  const files = ['Cargo.lock', 'desktop/src-tauri/Cargo.lock', 'Cargo.toml', 'desktop/src-tauri/Cargo.toml'];
+  const cargoHits = rankMentionCandidates(files, 'Cargo', {});
+  assert.equal(cargoHits[0].path, 'Cargo.toml');
+  assert.equal(cargoHits[1].path, 'desktop/src-tauri/Cargo.toml');
+  const lockHits = rankMentionCandidates(files, 'Cargo.lock', {});
+  assert.equal(lockHits[0].path, 'Cargo.lock');
+});

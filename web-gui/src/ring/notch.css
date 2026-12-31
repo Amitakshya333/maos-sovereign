@@ -618,7 +618,7 @@
 }
 
 .island-cmd-row input::placeholder {
-  color: color-mix(in srgb, var(--text) 44%, transparent);
+  color: color-mix(in srgb, var(--text) 60%, transparent);
   font-weight: 400;
 }
 

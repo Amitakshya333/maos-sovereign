@@ -170,7 +170,7 @@
   font-family: var(--font-mono);
   font-size: var(--text-sm);
   line-height: var(--lh-sm);
-  background: var(--surface-inset);
+  background: var(--editor-bg, var(--surface-inset));
   color: var(--text);
 }
 
@@ -180,7 +180,7 @@
 }
 
 .code-editor-host .cm-gutters {
-  background: var(--surface);
+  background: var(--editor-gutter, var(--surface-inset));
   color: var(--text-muted);
   border-right: 1px solid var(--hairline);
 }
@@ -188,6 +188,7 @@
 .code-editor-host .cm-activeLineGutter {
   background: var(--surface-hover);
   color: var(--text);
+  font-weight: var(--weight-label);
 }
 
 .code-editor-host .cm-activeLine {

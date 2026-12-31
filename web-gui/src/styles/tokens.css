@@ -85,6 +85,8 @@
   --surface: #14161b;
   --surface-raised: #1c1f26;
   --surface-inset: #0a0b0e;
+  --editor-bg: #0f1115;
+  --editor-gutter: #0c0d11;
   --surface-hover: #1c1f26;
   --surface-active: #252933;
 
@@ -220,6 +222,8 @@
   --surface: #ffffff;
   --surface-raised: #ffffff;
   --surface-inset: #f2f3f6;
+  --editor-bg: #ffffff;
+  --editor-gutter: #f4f5f8;
   --surface-hover: rgba(15, 17, 21, 0.045);
   --surface-active: rgba(15, 17, 21, 0.08);
 
@@ -304,6 +308,8 @@
   --surface: #000000;
   --surface-raised: #141414;
   --surface-inset: #000000;
+  --editor-bg: #000000;
+  --editor-gutter: #000000;
   --surface-hover: #1c1c1c;
   --surface-active: #2e2e2e;
 

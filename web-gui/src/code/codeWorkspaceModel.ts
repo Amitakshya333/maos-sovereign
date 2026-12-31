@@ -353,6 +353,24 @@ export function rankMentionCandidates(
     allPaths.push(clean);
   }
 
+  const lowerQuery = query.trim().toLowerCase();
+  const wantsLockfile = lowerQuery.includes('lock');
+  const isLockfile = (p: string): boolean => {
+    const base = fileBaseName(p).toLowerCase();
+    return (
+      base === 'cargo.lock' ||
+      base === 'package-lock.json' ||
+      base === 'pnpm-lock.yaml' ||
+      base === 'yarn.lock' ||
+      base === 'bun.lockb' ||
+      base === 'bun.lock' ||
+      base === 'poetry.lock' ||
+      base === 'uv.lock' ||
+      base === 'gemfile.lock' ||
+      base === 'composer.lock'
+    );
+  };
+
   const candidates: MentionCandidate[] = [];
   for (const path of allPaths) {
     const baseScore = fuzzyScorePath(query, path);
@@ -360,11 +378,12 @@ export function rankMentionCandidates(
     const isActive = activeClean !== null && path === activeClean;
     const isOpen = openSet.has(path);
     const openBonus = isActive ? 2_000_000 : isOpen ? 1_000_000 : 0;
+    const lockPenalty = !wantsLockfile && !isOpen && isLockfile(path) ? -500 : 0;
     candidates.push({
       path,
       isOpen,
       isActive,
-      score: openBonus + baseScore,
+      score: openBonus + baseScore + lockPenalty,
     });
   }
 
