@@ -263,6 +263,8 @@ pub enum Decision {
     Approval {
         action: ResolvedApprovalAction,
         label: String,
+        edits: Option<serde_json::Value>,
+        exclude_ops: Vec<u32>,
     },
     DismissMessage {
         item_id: String,

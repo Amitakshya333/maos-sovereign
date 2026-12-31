@@ -68,6 +68,8 @@ fn prefs_theme_str(theme_id: ThemeId) -> &'static str {
 pub(crate) async fn submit_decision(
     client: &DaemonClient,
     action: &ResolvedApprovalAction,
+    edits: Option<&serde_json::Value>,
+    exclude_ops: &[u32],
 ) -> Result<(), String> {
     if action.allow {
         let latest = client
@@ -88,8 +90,12 @@ pub(crate) async fn submit_decision(
     }
     let req = ApprovalDecisionRequest {
         allow: action.allow,
-        edits: None,
-        exclude_ops: Vec::new(),
+        edits: if action.allow { edits.cloned() } else { None },
+        exclude_ops: if action.allow {
+            exclude_ops.to_vec()
+        } else {
+            Vec::new()
+        },
     };
     client
         .decide_approval(&action.approval_id, &req)
@@ -119,8 +125,19 @@ async fn run_core(fx: CoreFx, ctx: &Ctx) {
                 return;
             };
             match decision {
-                Decision::Approval { action, .. } => {
-                    let result = submit_decision(&ctx.client, &action).await;
+                Decision::Approval {
+                    action,
+                    edits,
+                    exclude_ops,
+                    ..
+                } => {
+                    let result = submit_decision(
+                        &ctx.client,
+                        &action,
+                        edits.as_ref(),
+                        &exclude_ops,
+                    )
+                    .await;
                     let _ = ctx.tx.send(Msg::Core(CoreMsg::DecisionFinished {
                         id: action.approval_id,
                         allow: action.allow,
